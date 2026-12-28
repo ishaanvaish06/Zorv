@@ -8,6 +8,11 @@ export default defineConfig({
     baseURL: 'http://127.0.0.1:4173',
     headless: true,
     trace: 'on-first-retry',
+    launchOptions: {
+      // Expose plain 127.0.0.1 host candidates so WebRTC between local
+      // test contexts connects deterministically without mDNS/STUN.
+      args: ['--disable-features=WebRtcHideLocalIpsWithMdns'],
+    },
   },
   webServer: {
     command: 'npm run preview --workspace=crdt-studio-web -- --host 127.0.0.1 --port 4173',

@@ -6,7 +6,7 @@ import {
   exportKeyBase64Url,
   generateRoomKey,
   importKeyBase64Url,
-} from '../.test-dist/crypto.js';
+} from '../.test-dist/net/crypto.js';
 
 test('AES-256-GCM roundtrip, wrong-key failure, and tampered ciphertext rejection', async () => {
   const key = await generateRoomKey();

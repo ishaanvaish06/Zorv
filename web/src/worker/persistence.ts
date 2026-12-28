@@ -1,4 +1,4 @@
-import { decryptFramePayload, encryptFramePayload } from '../net/crypto';
+import { decryptFramePayload, encryptFramePayload } from '../net/crypto.js';
 
 const DB_NAME = 'crdt-studio-db';
 const DB_VERSION = 1;
@@ -272,4 +272,43 @@ export async function clearRoom(roomId: string): Promise<void> {
   snapshotsStore.delete(roomId);
   await deleteOpsForRoomInTx(opsStore, roomId);
   await transactionDone(tx);
+}
+
+export class PersistenceSession {
+  private timer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+
+  constructor(
+    private readonly report: (message: string) => void,
+    private readonly enqueue: (task: () => Promise<void>) => Promise<void>,
+  ) {}
+
+  async run(task: () => Promise<void>): Promise<void> {
+    if (this.closed) return;
+    try {
+      await task();
+    } catch (error) {
+      if (this.closed) return;
+      this.close();
+      this.report(error instanceof DOMException && error.name === 'QuotaExceededError'
+        ? 'Local storage is full. Edits will not be saved on this device.'
+        : 'Local storage is unavailable. Edits will not be saved on this device.');
+    }
+  }
+
+  scheduleSnapshot(write: () => Promise<void>): void {
+    if (this.closed) return;
+    clearTimeout(this.timer);
+    const timer = setTimeout(() => {
+      void this.enqueue(async () => {
+        if (this.timer === timer) await this.run(write);
+      });
+    }, 500);
+    this.timer = timer;
+  }
+
+  close(): void {
+    this.closed = true;
+    clearTimeout(this.timer);
+  }
 }

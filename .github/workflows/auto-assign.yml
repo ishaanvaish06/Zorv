@@ -9,12 +9,7 @@ permissions:
 
 jobs:
   assign:
-    if: >
-      !github.event.issue.pull_request &&
-      (contains(github.event.comment.body, '/assign') ||
-       contains(github.event.comment.body, 'assign me') ||
-       contains(github.event.comment.body, 'Assign me') ||
-       contains(github.event.comment.body, 'ASSIGN ME'))
+    if: "!github.event.issue.pull_request && contains(github.event.comment.body, 'assign')"
     runs-on: ubuntu-latest
     steps:
       - name: Assign commenter to issue
@@ -24,7 +19,13 @@ jobs:
             const issue = context.payload.issue;
             const commenter = context.payload.comment.user.login;
 
-            if (issue.assignees.length > 0) {
+            const { data: freshIssue } = await github.rest.issues.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+            });
+
+            if (freshIssue.assignee || (freshIssue.assignees && freshIssue.assignees.length > 0)) {
               return;
             }
 

@@ -1,10 +1,12 @@
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
 interface ClientSocket extends WebSocket {
   isAlive: boolean;
   roomId?: string;
   peerId?: string;
+  clientIp?: string;
+  ipTracked?: boolean;
   msgTimestamps?: number[];
 }
 
@@ -26,13 +28,18 @@ type InboundMessage = JoinRoomMessage | SignalMessage;
 const PORT = Number.parseInt(process.env.PORT ?? '8080', 10) || 8080;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const MAX_PAYLOAD_BYTES = 64 * 1024;
-const RATE_LIMIT_WINDOW_MS = 10_000;
-const RATE_LIMIT_MAX_MSGS = 60;
 const MAX_ID_LENGTH = 128;
 const parsePositiveInt = (raw: string | undefined, fallback: number): number => {
   const n = Number.parseInt(raw ?? '', 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
+const RATE_LIMIT_WINDOW_MS = parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 10_000);
+const RATE_LIMIT_MAX_MSGS = parsePositiveInt(process.env.RATE_LIMIT_MAX_MSGS, 60);
+const RATE_LIMIT_IP_MAX_MSGS = parsePositiveInt(
+  process.env.RATE_LIMIT_IP_MAX_MSGS,
+  RATE_LIMIT_MAX_MSGS * 5,
+);
+const MAX_CONNS_PER_IP = parsePositiveInt(process.env.MAX_CONNS_PER_IP, 20);
 const MAX_ROOMS = parsePositiveInt(process.env.MAX_ROOMS, 500);
 const MAX_PEERS_PER_ROOM = parsePositiveInt(process.env.MAX_PEERS_PER_ROOM, 16);
 
@@ -46,13 +53,66 @@ const ALLOWED_ORIGINS = new Set(
     .filter((s) => s.length > 0),
 );
 
+const ipConnections = new Map<string, number>();
+const ipMsgTimestamps = new Map<string, number[]>();
+
+function getClientIp(req: IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const firstHop = Array.isArray(forwarded)
+    ? forwarded[0]
+    : typeof forwarded === 'string'
+      ? forwarded.split(',')[0]
+      : undefined;
+  const candidate = firstHop?.trim() || req.socket.remoteAddress || 'unknown';
+  return candidate.slice(0, 128);
+}
+
+function trackIpConnection(ws: ClientSocket, ip: string): boolean {
+  const active = ipConnections.get(ip) ?? 0;
+  if (active >= MAX_CONNS_PER_IP) {
+    return false;
+  }
+  ipConnections.set(ip, active + 1);
+  ws.clientIp = ip;
+  ws.ipTracked = true;
+  return true;
+}
+
+function releaseIpConnection(ws: ClientSocket): void {
+  if (!ws.ipTracked || !ws.clientIp) {
+    return;
+  }
+  ws.ipTracked = false;
+  const active = ipConnections.get(ws.clientIp) ?? 0;
+  if (active <= 1) {
+    ipConnections.delete(ws.clientIp);
+  } else {
+    ipConnections.set(ws.clientIp, active - 1);
+  }
+}
+
+function recordWindowHit(timestamps: number[] | undefined, now: number, limit: number): { allowed: boolean; next: number[] } {
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  const next = (timestamps ?? []).filter((t) => t > cutoff);
+  next.push(now);
+  return { allowed: next.length <= limit, next };
+}
+
 function checkRateLimit(ws: ClientSocket): boolean {
   const now = Date.now();
-  const cutoff = now - RATE_LIMIT_WINDOW_MS;
-  const timestamps = (ws.msgTimestamps ?? []).filter((t) => t > cutoff);
-  timestamps.push(now);
-  ws.msgTimestamps = timestamps;
-  return timestamps.length <= RATE_LIMIT_MAX_MSGS;
+  const conn = recordWindowHit(ws.msgTimestamps, now, RATE_LIMIT_MAX_MSGS);
+  ws.msgTimestamps = conn.next;
+  if (!conn.allowed) {
+    return false;
+  }
+  if (ws.clientIp) {
+    const perIp = recordWindowHit(ipMsgTimestamps.get(ws.clientIp), now, RATE_LIMIT_IP_MAX_MSGS);
+    ipMsgTimestamps.set(ws.clientIp, perIp.next);
+    if (!perIp.allowed) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const rooms = new Map<string, Map<string, ClientSocket>>();
@@ -190,6 +250,14 @@ wss.on('connection', (rawWs, req) => {
     }
   }
   const ws = rawWs as ClientSocket;
+  const clientIp = getClientIp(req);
+  if (!trackIpConnection(ws, clientIp)) {
+    console.warn(
+      JSON.stringify({ event: 'ip_connection_limit_reached', maxConnsPerIp: MAX_CONNS_PER_IP, ip: clientIp }),
+    );
+    ws.close(1008, 'Too many connections from IP');
+    return;
+  }
   ws.isAlive = true;
 
   ws.on('pong', () => {
@@ -198,7 +266,17 @@ wss.on('connection', (rawWs, req) => {
 
   ws.on('message', (raw) => {
     if (!checkRateLimit(ws)) {
+      console.warn(
+        JSON.stringify({
+          event: 'rate_limit_exceeded',
+          ip: ws.clientIp ?? 'unknown',
+          windowMs: RATE_LIMIT_WINDOW_MS,
+          maxMsgs: RATE_LIMIT_MAX_MSGS,
+          ipMaxMsgs: RATE_LIMIT_IP_MAX_MSGS,
+        }),
+      );
       leaveCurrentRoom(ws);
+      releaseIpConnection(ws);
       ws.close(1008, 'Rate limit exceeded');
       return;
     }
@@ -220,18 +298,30 @@ wss.on('connection', (rawWs, req) => {
 
   ws.on('close', () => {
     leaveCurrentRoom(ws);
+    releaseIpConnection(ws);
   });
 
   ws.on('error', () => {
     leaveCurrentRoom(ws);
+    releaseIpConnection(ws);
   });
 });
 
 const heartbeat = setInterval(() => {
+  const cutoff = Date.now() - RATE_LIMIT_WINDOW_MS;
+  for (const [ip, timestamps] of ipMsgTimestamps.entries()) {
+    const fresh = timestamps.filter((t) => t > cutoff);
+    if (fresh.length === 0) {
+      ipMsgTimestamps.delete(ip);
+    } else if (fresh.length !== timestamps.length) {
+      ipMsgTimestamps.set(ip, fresh);
+    }
+  }
   for (const rawWs of wss.clients) {
     const ws = rawWs as ClientSocket;
     if (!ws.isAlive) {
       leaveCurrentRoom(ws);
+      releaseIpConnection(ws);
       ws.terminate();
       continue;
     }

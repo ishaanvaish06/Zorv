@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsc src/net/crypto.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM --skipLibCheck && node --test test/crypto.test.mjs && rm -rf .test-dist",
+    "test": "tsc src/net/crypto.ts src/net/transport.ts src/worker/persistence.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM --skipLibCheck && node --test test/crypto.test.mjs test/transport.test.mjs test/persistence.test.mjs && rm -rf .test-dist",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

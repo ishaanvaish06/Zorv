@@ -22,12 +22,15 @@ YataDoc::Block* YataDoc::allocate_block(
     std::string text,
     bool is_deleted
 ) {
+    uint32_t len = static_cast<uint32_t>(text.size());
     blocks_pool_.push_back(Block{
         id,
         left_origin,
         right_origin,
         std::move(text),
+        len,
         is_deleted,
+        false,
         nullptr,
         0,
         nullptr,
@@ -94,7 +97,7 @@ std::pair<YataDoc::Block*, size_t> YataDoc::find_block_at(ItemId id) const {
     --it;
     Block* b = it->second;
     uint32_t offset = id.clock - b->id.clock;
-    if (offset >= b->text.size()) {
+    if (offset >= b->len) {
         return {nullptr, 0};
     }
     return {b, static_cast<size_t>(offset)};
@@ -114,7 +117,7 @@ std::optional<uint32_t> YataDoc::first_missing_clock(uint64_t client_id, uint32_
     auto it = map.upper_bound(cur);
     if (it != map.begin()) {
         auto prev = std::prev(it);
-        uint32_t prev_end = prev->second->id.clock + static_cast<uint32_t>(prev->second->text.size());
+        uint32_t prev_end = prev->second->id.clock + prev->second->len;
         if (prev_end > cur) {
             cur = prev_end;
         }
@@ -123,7 +126,7 @@ std::optional<uint32_t> YataDoc::first_missing_clock(uint64_t client_id, uint32_
         if (it->first > cur) {
             return cur;
         }
-        uint32_t blk_end = it->second->id.clock + static_cast<uint32_t>(it->second->text.size());
+        uint32_t blk_end = it->second->id.clock + it->second->len;
         if (blk_end > cur) {
             cur = blk_end;
         }
@@ -355,8 +358,12 @@ void YataDoc::insert_block_after(Block* prev, Block* new_blk) {
 YataDoc::Block* YataDoc::split_block(Block* b, size_t offset) {
     ItemId right_id{b->id.client_id, b->id.clock + static_cast<uint32_t>(offset)};
     ItemId right_left_origin{b->id.client_id, b->id.clock + static_cast<uint32_t>(offset - 1)};
-    std::string right_text = b->text.substr(offset);
-    b->text.resize(offset);
+    uint32_t right_len = b->len - static_cast<uint32_t>(offset);
+    std::string right_text = b->compacted ? std::string{} : b->text.substr(offset);
+    if (!b->compacted) {
+        b->text.resize(offset);
+    }
+    b->len = static_cast<uint32_t>(offset);
 
     Block* right_blk = allocate_block(
         right_id,
@@ -365,6 +372,8 @@ YataDoc::Block* YataDoc::split_block(Block* b, size_t offset) {
         std::move(right_text),
         b->is_deleted
     );
+    right_blk->len = right_len;
+    right_blk->compacted = b->compacted;
     right_blk->parent_blk = b;
     right_blk->side_left = false;
     right_blk->right_children = std::move(b->right_children);
@@ -386,7 +395,7 @@ void YataDoc::mark_block_deleted(Block* b) {
     if (b->is_deleted) {
         return;
     }
-    size_t len = b->text.size();
+    size_t len = b->len;
     b->is_deleted = true;
     total_active_chars_ -= len;
     total_tombstone_chars_ += len;
@@ -403,14 +412,14 @@ void YataDoc::advance_state_vector(uint64_t client_id) {
     auto it = map.upper_bound(expected);
     if (it != map.begin()) {
         auto prev = std::prev(it);
-        uint32_t prev_end = prev->second->id.clock + static_cast<uint32_t>(prev->second->text.size());
+        uint32_t prev_end = prev->second->id.clock + prev->second->len;
         if (prev_end > expected) {
             state_vector_.update(client_id, prev_end - 1);
             expected = prev_end;
         }
     }
     while (it != map.end() && it->first == expected) {
-        uint32_t end_clock = it->second->id.clock + static_cast<uint32_t>(it->second->text.size());
+        uint32_t end_clock = it->second->id.clock + it->second->len;
         state_vector_.update(client_id, end_clock - 1);
         expected = end_clock;
         ++it;
@@ -480,10 +489,10 @@ std::vector<Operation> YataDoc::local_delete(size_t index, size_t len, std::stri
             cur_blk = nxt;
             continue;
         }
-        if (cur_blk->text.size() > remaining) {
+        if (cur_blk->len > remaining) {
             nxt = split_block(cur_blk, remaining);
         }
-        size_t del_len = cur_blk->text.size();
+        size_t del_len = cur_blk->len;
         Operation op;
         op.kind = Operation::Kind::Delete;
         op.id = cur_blk->id;
@@ -573,7 +582,7 @@ bool YataDoc::integrate_insert(
         auto [block, offset] = find_block_at(ItemId{op.id.client_id, clock});
         if (block != nullptr) {
             overlaps = true;
-            clock += std::min(end_clock - clock, static_cast<uint32_t>(block->text.size() - offset));
+            clock += std::min(end_clock - clock, block->len - static_cast<uint32_t>(offset));
             continue;
         }
         uint32_t gap_end = end_clock;
@@ -634,7 +643,7 @@ bool YataDoc::integrate_insert(
     Block* left_blk = nullptr;
     if (effective.left_origin.has_value()) {
         auto [lblk, loff] = find_block_at(*effective.left_origin);
-        if (loff + 1 < lblk->text.size()) {
+        if (loff + 1 < lblk->len) {
             split_block(lblk, loff + 1);
         }
         left_blk = lblk;
@@ -674,7 +683,7 @@ bool YataDoc::integrate_insert(
         left_blk != nullptr &&
         left_blk->id.client_id == effective.id.client_id &&
         !left_blk->is_deleted &&
-        left_blk->id.clock + left_blk->text.size() == effective.id.clock &&
+        left_blk->id.clock + left_blk->len == effective.id.clock &&
         effective.left_origin.has_value() &&
         *effective.left_origin == left_blk->end_id() &&
         left_blk->right_origin == effective.right_origin &&
@@ -684,6 +693,7 @@ bool YataDoc::integrate_insert(
 
     if (can_coalesce) {
         left_blk->text.append(effective.text);
+        left_blk->len += static_cast<uint32_t>(effective.text.size());
         total_active_chars_ += effective.text.size();
         add_tree_delta(left_blk->leaf, 0, static_cast<int64_t>(effective.text.size()));
     } else {
@@ -757,14 +767,14 @@ bool YataDoc::integrate_delete(const Operation& op) {
             blk = split_block(blk, off);
         }
         uint32_t rem = end - cur;
-        if (blk->text.size() > rem) {
+        if (blk->len > rem) {
             split_block(blk, rem);
         }
         if (!blk->is_deleted) {
             mark_block_deleted(blk);
             any_newly_deleted = true;
         }
-        cur += static_cast<uint32_t>(blk->text.size());
+        cur += blk->len;
     }
     return any_newly_deleted;
 }
@@ -828,6 +838,7 @@ DocStats YataDoc::get_stats() const {
         total_tombstone_chars_,
         total_blocks_,
         pending_count_,
+        total_compacted_chars_,
     };
 }
 
@@ -838,14 +849,14 @@ std::vector<Operation> YataDoc::collect_missing_inserts(const StateVector& remot
         auto it = clock_map.upper_bound(remote_next);
         if (it != clock_map.begin()) {
             auto prev = std::prev(it);
-            uint32_t prev_end = prev->second->id.clock + static_cast<uint32_t>(prev->second->text.size());
+            uint32_t prev_end = prev->second->id.clock + prev->second->len;
             if (prev_end > remote_next) {
                 it = prev;
             }
         }
         for (; it != clock_map.end(); ++it) {
             const Block* b = it->second;
-            uint32_t b_end = b->id.clock + static_cast<uint32_t>(b->text.size());
+            uint32_t b_end = b->id.clock + b->len;
             if (b_end <= remote_next) {
                 continue;
             }
@@ -856,12 +867,14 @@ std::vector<Operation> YataDoc::collect_missing_inserts(const StateVector& remot
                 op.id = ItemId{cid, remote_next};
                 op.left_origin = ItemId{cid, remote_next - 1};
                 op.right_origin = b->right_origin;
-                op.text = b->text.substr(skip);
+                op.text = b->compacted
+                    ? std::string(b->len - skip, '\0')
+                    : b->text.substr(skip);
             } else {
                 op.id = b->id;
                 op.left_origin = b->left_origin;
                 op.right_origin = b->right_origin;
-                op.text = b->text;
+                op.text = b->compacted ? std::string(b->len, '\0') : b->text;
             }
             inserts.push_back(std::move(op));
         }
@@ -876,7 +889,7 @@ std::vector<Operation> YataDoc::collect_deletes() const {
             if (!blk->is_deleted) {
                 continue;
             }
-            uint32_t len = static_cast<uint32_t>(blk->text.size());
+            uint32_t len = blk->len;
             if (!deletes.empty() &&
                 deletes.back().id.client_id == cid &&
                 deletes.back().id.clock + deletes.back().delete_len == clock) {
@@ -944,10 +957,10 @@ std::vector<Operation> YataDoc::delete_by_item_range(
             blk = split_block(blk, off);
         }
         uint32_t rem = end - cur;
-        if (blk->text.size() > rem) {
+        if (blk->len > rem) {
             split_block(blk, rem);
         }
-        uint32_t seg_len = static_cast<uint32_t>(blk->text.size());
+        uint32_t seg_len = blk->len;
         if (!blk->is_deleted) {
             if (deleted_segments != nullptr) {
                 deleted_segments->emplace_back(blk->id, blk->text);
@@ -962,6 +975,67 @@ std::vector<Operation> YataDoc::delete_by_item_range(
         cur += seg_len;
     }
     return out;
+}
+
+StateVector YataDoc::common_frontier(const std::vector<StateVector>& peer_frontiers) {
+    StateVector frontier;
+    if (peer_frontiers.empty()) {
+        return frontier;
+    }
+    for (const auto& [client_id, clock] : peer_frontiers.front().entries()) {
+        uint32_t common = clock;
+        bool acknowledged = true;
+        for (size_t i = 1; i < peer_frontiers.size(); ++i) {
+            std::optional<uint32_t> peer_clock = peer_frontiers[i].get(client_id);
+            if (!peer_clock.has_value()) {
+                acknowledged = false;
+                break;
+            }
+            common = std::min(common, *peer_clock);
+        }
+        if (acknowledged) {
+            frontier.update(client_id, common);
+        }
+    }
+    return frontier;
+}
+
+size_t YataDoc::compact_tombstones(const std::vector<StateVector>& peer_frontiers) {
+    if (peer_frontiers.empty()) {
+        return 0;
+    }
+    return compact_tombstones(common_frontier(peer_frontiers));
+}
+
+size_t YataDoc::compact_tombstones(const StateVector& frontier) {
+    std::vector<Block*> blocks;
+    blocks.reserve(total_blocks_);
+    const LeafNode* leaf = head_leaf_;
+    while (leaf != nullptr) {
+        blocks.insert(blocks.end(), leaf->blocks.begin(), leaf->blocks.end());
+        leaf = leaf->next;
+    }
+
+    size_t collected = 0;
+    for (Block* block : blocks) {
+        if (!block->is_deleted || block->compacted) {
+            continue;
+        }
+        std::optional<uint32_t> acknowledged = frontier.get(block->id.client_id);
+        if (!acknowledged.has_value() || block->id.clock > *acknowledged) {
+            continue;
+        }
+        if (block->end_id().clock > *acknowledged) {
+            split_block(block, static_cast<size_t>(*acknowledged - block->id.clock + 1));
+        }
+        collected += block->len;
+        total_tombstone_chars_ -= block->len;
+        total_compacted_chars_ += block->len;
+        block->text.clear();
+        block->text.shrink_to_fit();
+        block->compacted = true;
+    }
+    return collected;
 }
 
 std::vector<uint8_t> YataDoc::compact_snapshot() const {
@@ -1004,7 +1078,7 @@ std::vector<uint8_t> YataDoc::compact_snapshot_at(const StateVector& safe_fronti
         op.id = b->id;
         op.left_origin = b->left_origin;
         op.right_origin = b->right_origin;
-        op.text = b->text;
+        op.text = b->compacted ? std::string(b->len, '\0') : b->text;
         std::vector<uint8_t> op_bytes = crdt::codec::encode_operation(op);
         out.insert(out.end(), op_bytes.begin(), op_bytes.end());
         out.push_back(b->is_deleted ? 1U : 0U);
@@ -1162,7 +1236,7 @@ bool YataDoc::apply_compact_snapshot(std::span<const uint8_t> data) {
                 auto [lb, loff] = find_block_at(*nb->left_origin);
                 if (lb != nullptr) {
                     left_blk = lb;
-                    left_ready = (lb != nb) && (loff + 1 == lb->text.size());
+                    left_ready = (lb != nb) && (loff + 1 == lb->len);
                 }
             }
             Block* right_blk = nullptr;

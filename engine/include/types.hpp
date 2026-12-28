@@ -92,6 +92,7 @@ struct DocStats {
     size_t tombstone_chars = 0;
     size_t block_count = 0;
     size_t pending_ops = 0;
+    size_t compacted_chars = 0;
 };
 
 }

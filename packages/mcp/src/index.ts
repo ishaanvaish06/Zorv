@@ -61,6 +61,17 @@ const TOOLS = [
     },
   },
   {
+    name: 'zorv_inspect_document',
+    description: 'Inspect read-only document metadata (character count, tombstone count, and state vector summary) without mutating state',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: 'Unique buffer / room identifier' },
+      },
+      required: ['roomId'],
+    },
+  },
+  {
     name: 'zorv_close_buffer',
     description: 'Close an open CRDT buffer and release its WASM memory',
     inputSchema: {
@@ -170,6 +181,30 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     const doc = requireBuffer(requireRoomId(args));
     return {
       content: [{ type: 'text', text: JSON.stringify(doc.getStats()) }],
+    };
+  }
+
+  if (name === 'zorv_inspect_document') {
+    const roomId = requireRoomId(args);
+    const doc = requireBuffer(roomId);
+    const stats = doc.getStats();
+    const stateVector = doc.getStateVector();
+    const summary = {
+      roomId,
+      characterCount: stats.activeChars,
+      tombstoneCount: stats.tombstoneChars,
+      blockCount: stats.blockCount,
+      pendingOps: stats.pendingOps,
+      rawBytes: stats.rawBytes,
+      compressedBytes: stats.compressedBytes,
+      stateVector: {
+        byteLength: stateVector.byteLength,
+        hex: Buffer.from(stateVector).toString('hex'),
+        base64: Buffer.from(stateVector).toString('base64'),
+      },
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(summary) }],
     };
   }
 

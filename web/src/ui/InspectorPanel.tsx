@@ -268,7 +268,12 @@ export function InspectorPanel({
             trafficLog.map((item, idx) => {
               const { label, cls } = formatKindTag(item.kind);
               return (
-                <div key={`${item.timestamp}-${idx}`} className="traffic-row">
+                <div
+                  key={`${item.timestamp}-${idx}`}
+                  className="traffic-row"
+                  data-kind={item.kind}
+                  data-direction={item.direction}
+                >
                   <span className={item.direction === 'in' ? 'tag-dir-in' : 'tag-dir-out'}>
                     {item.direction.toUpperCase()}
                   </span>

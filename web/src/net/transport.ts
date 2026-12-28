@@ -1,4 +1,4 @@
-import { decryptFramePayload, encryptFramePayload } from './crypto';
+import { decryptFramePayload, encryptFramePayload } from './crypto.js';
 
 export const FRAME_STATE_VECTOR = 0x01;
 export const FRAME_DELTA = 0x02;
@@ -225,6 +225,9 @@ export class P2PTransport {
   private relayWs: WebSocket | null = null;
   private bc: BroadcastChannel | null = null;
   private readonly peers = new Map<string, PeerLink>();
+  private readonly knownPeers = new Set<string>();
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly reconnectAttempts = new Map<string, number>();
   private readonly broadcastPeers = new Set<string>();
   private readonly peerStateVectors = new Map<string, Map<bigint, number>>();
   private readonly lastSvReplyAt = new Map<string, number>();
@@ -269,8 +272,30 @@ export class P2PTransport {
   setOffline(offline: boolean): void {
     const wasOffline = this.offline;
     this.offline = offline;
+    if (offline && !wasOffline) {
+      // Simulate a real network drop for WebRTC peers: tear the peer
+      // connections down but remember who was in the room so going back
+      // online re-establishes them and re-runs state-vector delta sync.
+      for (const remoteId of Array.from(this.reconnectTimers.keys())) {
+        this.clearReconnectTimer(remoteId);
+      }
+      for (const [remoteId, link] of Array.from(this.peers.entries())) {
+        this.peers.delete(remoteId);
+        this.peerStateVectors.delete(remoteId);
+        this.lastSvReplyAt.delete(remoteId);
+        this.closePeerLink(link);
+      }
+      this.notifyPeersChanged();
+      return;
+    }
     if (wasOffline && !offline && !this.closed) {
-      void this.syncAllPeers();
+      // WebRTC peers re-sync on channel reopen via reconnectPeer; the
+      // broadcast sync covers BroadcastChannel and relay peers only, so
+      // nobody gets the state vector twice.
+      void this.syncAllPeers(this.knownPeers);
+      for (const remoteId of this.knownPeers) {
+        this.reconnectPeer(remoteId, true);
+      }
     }
   }
 
@@ -401,6 +426,11 @@ export class P2PTransport {
       this.closePeerLink(link);
     }
     this.peers.clear();
+    this.knownPeers.clear();
+    for (const remoteId of Array.from(this.reconnectTimers.keys())) {
+      this.clearReconnectTimer(remoteId);
+    }
+    this.reconnectAttempts.clear();
     this.broadcastPeers.clear();
     this.peerStateVectors.clear();
     this.lastSvReplyAt.clear();
@@ -440,20 +470,21 @@ export class P2PTransport {
     payload: Uint8Array,
     kind: FrameKind,
     reliable: boolean,
+    excludePeers?: ReadonlySet<string>,
   ): Promise<void> {
     const frame = await this.encryptTaggedFrame(tag, payload);
     if (!frame || this.closed) {
       return;
     }
-    this.sendFrameToAll(frame, kind, reliable);
+    this.sendFrameToAll(frame, kind, reliable, excludePeers);
   }
 
-  async syncAllPeers(): Promise<void> {
+  async syncAllPeers(excludePeers?: ReadonlySet<string>): Promise<void> {
     if (this.offline || this.closed) {
       return;
     }
     const sv = await this.sync.getStateVector();
-    await this.encryptAndSendAll(FRAME_STATE_VECTOR, sv, 'state-vector', true);
+    await this.encryptAndSendAll(FRAME_STATE_VECTOR, sv, 'state-vector', true, excludePeers);
   }
 
   private emitTraffic(direction: 'in' | 'out', kind: FrameKind, bytes: number, peerId: string): void {
@@ -593,12 +624,19 @@ export class P2PTransport {
       if (msg.type === 'room-peers' && Array.isArray(msg.peers)) {
         for (const remoteId of msg.peers) {
           if (typeof remoteId === 'string' && remoteId !== this.peerId) {
-            void this.ensurePeerConnection(remoteId, this.peerId < remoteId).catch(() => undefined);
+            this.knownPeers.add(remoteId);
+            // Signaling (re)join: revive dead links, and re-exchange state
+            // vectors on healthy ones so ops missed during the drop sync.
+            this.reconnectPeer(remoteId, false);
           }
         }
       } else if (msg.type === 'peer-joined' && typeof msg.peerId === 'string' && msg.peerId !== this.peerId) {
+        this.knownPeers.add(msg.peerId);
         void this.ensurePeerConnection(msg.peerId, this.peerId < msg.peerId).catch(() => undefined);
       } else if (msg.type === 'peer-left' && typeof msg.peerId === 'string') {
+        this.knownPeers.delete(msg.peerId);
+        this.clearReconnectTimer(msg.peerId);
+        this.reconnectAttempts.delete(msg.peerId);
         this.peerStateVectors.delete(msg.peerId);
         this.lastSvReplyAt.delete(msg.peerId);
         this.signalQueues.delete(msg.peerId);
@@ -651,6 +689,91 @@ export class P2PTransport {
     }
   }
 
+  private clearReconnectTimer(remoteId: string): void {
+    const timer = this.reconnectTimers.get(remoteId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.reconnectTimers.delete(remoteId);
+    }
+  }
+
+  private isLinkOpen(link: PeerLink | undefined): boolean {
+    return link?.reliable?.readyState === 'open';
+  }
+
+  // Re-establish a WebRTC link after a drop. A healthy link only re-runs
+  // state-vector exchange; a dead one is recreated. The deterministic
+  // initiator (smaller peerId) offers on recovery so both sides do not
+  // offer at once, unless forceOffer is set (this side just came back
+  // online and the other side may simply be waiting). Perfect negotiation
+  // in handleSignal resolves any remaining glare.
+  private reconnectPeer(remoteId: string, forceOffer: boolean, forceRecreate = false): void {
+    if (this.closed || this.offline || !this.knownPeers.has(remoteId)) {
+      return;
+    }
+    const existing = this.peers.get(remoteId);
+    if (this.isLinkOpen(existing)) {
+      this.clearReconnectTimer(remoteId);
+      this.reconnectAttempts.delete(remoteId);
+      void this.syncPeer(remoteId).catch(() => undefined);
+      return;
+    }
+    if (
+      existing &&
+      !forceOffer &&
+      !forceRecreate &&
+      (existing.pc.connectionState === 'connecting' || existing.pc.connectionState === 'new')
+    ) {
+      return;
+    }
+    if (existing) {
+      this.peers.delete(remoteId);
+      this.peerStateVectors.delete(remoteId);
+      this.lastSvReplyAt.delete(remoteId);
+      this.closePeerLink(existing);
+      this.notifyPeersChanged();
+    }
+    const initiator = forceOffer || this.peerId < remoteId;
+    void this.ensurePeerConnection(remoteId, initiator).catch(() => undefined);
+    if (initiator) {
+      this.schedulePeerReconnect(remoteId, 5000);
+    }
+  }
+
+  private schedulePeerReconnect(remoteId: string, delayMs?: number): void {
+    if (this.closed || this.offline || !this.knownPeers.has(remoteId)) {
+      return;
+    }
+    if (this.reconnectTimers.has(remoteId)) {
+      return;
+    }
+    const attempt = (this.reconnectAttempts.get(remoteId) ?? 0) + 1;
+    this.reconnectAttempts.set(remoteId, attempt);
+    const delay = delayMs ?? Math.min(10000, 500 * 2 ** (attempt - 1));
+    if (this.getConnectedPeers().length === 0) {
+      this.onStatusChange?.('connecting');
+    }
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(remoteId);
+      if (this.closed || this.offline || !this.knownPeers.has(remoteId)) {
+        return;
+      }
+      if (this.isLinkOpen(this.peers.get(remoteId))) {
+        this.reconnectAttempts.delete(remoteId);
+        return;
+      }
+      // Only the initiator re-offers; the other side drops its stale link
+      // and waits for that offer, which handleSignal turns into an answer.
+      // The initiator keeps retrying with backoff until the channel opens,
+      // so a peer that is still offline is picked up when it returns.
+      this.reconnectPeer(remoteId, false, true);
+      if (this.peerId < remoteId && !this.isLinkOpen(this.peers.get(remoteId))) {
+        this.schedulePeerReconnect(remoteId);
+      }
+    }, delay);
+    this.reconnectTimers.set(remoteId, timer);
+  }
+
   private async ensurePeerConnection(remoteId: string, initiator: boolean): Promise<PeerLink> {
     const existing = this.peers.get(remoteId);
     if (existing) {
@@ -676,11 +799,27 @@ export class P2PTransport {
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.peers.get(remoteId) !== link) {
+        return;
+      }
+      if (pc.connectionState === 'connected') {
+        this.clearReconnectTimer(remoteId);
+        this.reconnectAttempts.delete(remoteId);
+        return;
+      }
+      if (pc.connectionState === 'disconnected') {
+        // Transient drops often recover on their own; give ICE a grace
+        // period before tearing the link down and re-offering.
+        this.schedulePeerReconnect(remoteId, 3000);
+        return;
+      }
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         this.peerStateVectors.delete(remoteId);
+        this.lastSvReplyAt.delete(remoteId);
         this.closePeerLink(link);
         this.peers.delete(remoteId);
         this.notifyPeersChanged();
+        this.schedulePeerReconnect(remoteId);
       }
     };
 
@@ -703,6 +842,7 @@ export class P2PTransport {
         await pc.setLocalDescription(offer);
         if (!this.closed && pc.localDescription) {
           this.sendSignal(remoteId, { sdp: pc.localDescription.toJSON() });
+          this.schedulePeerReconnect(remoteId, 5000);
         }
       } catch {
       } finally {
@@ -735,17 +875,24 @@ export class P2PTransport {
 
     channel.onopen = () => {
       if (channel === link.reliable) {
+        this.clearReconnectTimer(link.peerId);
+        this.reconnectAttempts.delete(link.peerId);
         this.onStatusChange?.('connected');
         this.notifyPeersChanged();
+        // State-vector exchange on every (re)open: the peer replies with
+        // only the binary ops this side is missing, and vice versa.
         void this.syncPeer(link.peerId).catch(() => undefined);
       }
     };
 
     channel.onclose = () => {
-      if (channel === link.reliable) {
+      if (channel === link.reliable && this.peers.get(link.peerId) === link) {
         this.peerStateVectors.delete(link.peerId);
         this.lastSvReplyAt.delete(link.peerId);
         this.notifyPeersChanged();
+        if (link.pc.connectionState !== 'connected') {
+          this.schedulePeerReconnect(link.peerId);
+        }
       }
     };
 
@@ -760,6 +907,13 @@ export class P2PTransport {
   }
 
   private async handleSignal(remoteId: string, data: SignalPayload): Promise<void> {
+    if (this.closed || this.offline) {
+      // The initiator's reconnect watchdog re-offers with backoff, and
+      // coming back online re-offers immediately, so dropping signals
+      // while offline loses nothing.
+      return;
+    }
+    this.knownPeers.add(remoteId);
     const link = await this.ensurePeerConnection(remoteId, false);
     const { pc } = link;
     const polite = this.peerId < remoteId;
@@ -831,9 +985,17 @@ export class P2PTransport {
     this.sendFrameToPeer(peerId, frame, 'state-vector', true);
   }
 
-  private sendFrameToAll(frame: Uint8Array, kind: FrameKind, reliable: boolean): void {
+  private sendFrameToAll(
+    frame: Uint8Array,
+    kind: FrameKind,
+    reliable: boolean,
+    excludePeers?: ReadonlySet<string>,
+  ): void {
     const targets = this.getConnectedPeers();
     for (const peerId of targets) {
+      if (excludePeers?.has(peerId)) {
+        continue;
+      }
       this.sendFrameToPeer(peerId, frame, kind, reliable);
     }
   }

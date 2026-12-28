@@ -1,7 +1,18 @@
+from __future__ import annotations
+
+import asyncio
 import ctypes
 import os
 from pathlib import Path
-from typing import Optional
+from types import TracebackType
+from typing import Optional, TypedDict
+
+
+class MarkEntry(TypedDict):
+    start: int
+    end: int
+    attr: str
+    value: str
 
 
 def _default_lib_path() -> Path:
@@ -222,8 +233,62 @@ class ZorvDoc:
             self._lib.doc_destroy(handle)
             self._handle = 0
 
+    def __enter__(self) -> ZorvDoc:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        self.close()
+
     def __del__(self) -> None:
         self.close()
+
+
+class AsyncZorvDoc:
+    def __init__(self, client_id: int = 1) -> None:
+        self._doc = ZorvDoc(client_id=client_id)
+
+    async def insert(self, index: int, text: str) -> bytes:
+        return await asyncio.to_thread(self._doc.insert, index, text)
+
+    async def delete(self, index: int, length: int) -> bytes:
+        return await asyncio.to_thread(self._doc.delete, index, length)
+
+    async def get_text(self) -> str:
+        return await asyncio.to_thread(self._doc.get_text)
+
+    async def get_state_vector(self) -> bytes:
+        return await asyncio.to_thread(self._doc.get_state_vector)
+
+    async def encode_delta(self, remote_sv: bytes = b"") -> bytes:
+        return await asyncio.to_thread(self._doc.encode_delta, remote_sv)
+
+    async def apply_delta(self, delta: bytes) -> int:
+        return await asyncio.to_thread(self._doc.apply_delta, delta)
+
+    async def undo(self) -> bytes:
+        return await asyncio.to_thread(self._doc.undo)
+
+    async def redo(self) -> bytes:
+        return await asyncio.to_thread(self._doc.redo)
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._doc.close)
+
+    async def __aenter__(self) -> AsyncZorvDoc:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        await self.close()
 
 
 class ZorvMap:
@@ -278,6 +343,17 @@ class ZorvMap:
         if handle != 0:
             self._lib.map_destroy(handle)
             self._handle = 0
+
+    def __enter__(self) -> ZorvMap:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        self.close()
 
     def __del__(self) -> None:
         self.close()
@@ -337,6 +413,17 @@ class ZorvList:
             self._lib.list_destroy(handle)
             self._handle = 0
 
+    def __enter__(self) -> ZorvList:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        self.close()
+
     def __del__(self) -> None:
         self.close()
 
@@ -357,7 +444,7 @@ class MarkSet:
         ab = attr.encode("utf-8")
         self._lib.marks_remove_mark(self._handle, start_cid, start_clk, end_cid, end_clk, ab, len(ab))
 
-    def get_marks_at(self, doc: ZorvDoc, index: int) -> list[dict[str, object]]:
+    def get_marks_at(self, doc: ZorvDoc, index: int) -> list[MarkEntry]:
         if index < 0:
             return []
         n = self._lib.marks_get_marks_at(self._handle, doc._handle, index)
@@ -386,7 +473,7 @@ class MarkSet:
             raise ValueError("Varint exceeds max length")
 
         count = read_varint()
-        out = []
+        out: list[MarkEntry] = []
         for _ in range(count):
             s_idx = read_varint()
             e_idx = read_varint()
@@ -423,6 +510,17 @@ class MarkSet:
         if handle != 0:
             self._lib.marks_destroy(handle)
             self._handle = 0
+
+    def __enter__(self) -> MarkSet:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        self.close()
 
     def __del__(self) -> None:
         self.close()

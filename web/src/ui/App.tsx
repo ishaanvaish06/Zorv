@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getOrCreateRoomKeyStateFromHash, type RoomKeyStatus } from '../net/crypto';
 import { P2PTransport, type TrafficEvent, type TransportMode } from '../net/transport';
 import type { DocStats, WorkerRequest, WorkerResponse } from '../worker/crdt.worker';
-import { appendDelta, loadRoomState, saveSnapshot } from '../worker/persistence';
+import { appendDelta, loadRoomState, PersistenceSession, saveSnapshot } from '../worker/persistence';
 import { EditorPane, type EditorPaneHandle, type LocalTextChange, type RemotePeerCursor } from './EditorPane';
 import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -126,6 +126,8 @@ export function App() {
   const [remoteCursorsMap, setRemoteCursorsMap] = useState<Record<string, RemotePeerCursor>>({});
   const [cryptoKey, setCryptoKey] = useState<CryptoKey | null>(null);
   const [roomKeyStatus, setRoomKeyStatus] = useState<RoomKeyStatus>('active');
+  const [storageWarning, setStorageWarning] = useState('');
+  const persistenceRef = useRef<PersistenceSession | null>(null);
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -184,47 +186,55 @@ export function App() {
     [callWorker],
   );
 
+  const compact = useCallback(async () => {
+    const svRes = await callWorker<Extract<WorkerResponse, { type: 'getStateVector' }>>({
+      type: 'getStateVector',
+    });
+    const safeFrontier = transportRef.current?.getSafeFrontier(svRes.stateVector) ?? svRes.stateVector;
+    const [snapRes, undoRes] = await Promise.all([
+      callWorker<Extract<WorkerResponse, { type: 'compactSnapshotAt' }>>({
+        type: 'compactSnapshotAt',
+        stateVector: safeFrontier,
+      }),
+      callWorker<Extract<WorkerResponse, { type: 'serializeUndo' }>>({
+        type: 'serializeUndo',
+      }),
+    ]);
+    if (snapRes.snapshot.byteLength > 0) {
+      const snapshotOpIds = new Set(knownOpIdsRef.current);
+      const saved = await saveSnapshot(
+        roomId,
+        snapRes.snapshot,
+        cryptoKeyRef.current,
+        undoRes.data,
+        snapshotOpIds,
+      );
+      if (saved) {
+        for (const id of snapshotOpIds) {
+          knownOpIdsRef.current.delete(id);
+        }
+      }
+    }
+  }, [callWorker, roomId]);
+
   const persistAndCompact = useCallback(
     async (delta: Uint8Array) => {
       if (delta.byteLength === 0) {
         return;
       }
-      const { recordId, shouldCompact } = await appendDelta(roomId, delta, cryptoKeyRef.current);
-      if (recordId >= 0) {
-        knownOpIdsRef.current.add(recordId);
-      }
-      if (shouldCompact) {
-        const svRes = await callWorker<Extract<WorkerResponse, { type: 'getStateVector' }>>({
-          type: 'getStateVector',
-        });
-        const safeFrontier = transportRef.current?.getSafeFrontier(svRes.stateVector) ?? svRes.stateVector;
-        const [snapRes, undoRes] = await Promise.all([
-          callWorker<Extract<WorkerResponse, { type: 'compactSnapshotAt' }>>({
-            type: 'compactSnapshotAt',
-            stateVector: safeFrontier,
-          }),
-          callWorker<Extract<WorkerResponse, { type: 'serializeUndo' }>>({
-            type: 'serializeUndo',
-          }),
-        ]);
-        if (snapRes.snapshot.byteLength > 0) {
-          const snapshotOpIds = new Set(knownOpIdsRef.current);
-          const saved = await saveSnapshot(
-            roomId,
-            snapRes.snapshot,
-            cryptoKeyRef.current,
-            undoRes.data,
-            snapshotOpIds,
-          );
-          if (saved) {
-            for (const id of snapshotOpIds) {
-              knownOpIdsRef.current.delete(id);
-            }
-          }
+      const session = persistenceRef.current;
+      if (!session) return;
+      await session.run(async () => {
+        const { recordId, shouldCompact } = await appendDelta(roomId, delta, cryptoKeyRef.current);
+        if (recordId >= 0) {
+          knownOpIdsRef.current.add(recordId);
         }
-      }
+        if (shouldCompact) {
+          session.scheduleSnapshot(compact);
+        }
+      });
     },
-    [callWorker, roomId],
+    [compact, roomId],
   );
 
   useEffect(() => {
@@ -257,6 +267,8 @@ export function App() {
       pendingRef.current.clear();
     };
 
+    const session = new PersistenceSession(setStorageWarning, enqueue);
+    persistenceRef.current = session;
     let cancelled = false;
 
     void enqueue(async () => {
@@ -268,31 +280,40 @@ export function App() {
           setRoomKeyStatus(status);
         }
         await callWorker({ type: 'init', clientId: identity.clientId });
-        const persisted = await loadRoomState(roomId, roomKey);
-        knownOpIdsRef.current = new Set(persisted.opIds);
-        if (!cancelled && persisted.decryptFailures > 0) {
-          setDecryptFailures((prev) => prev + persisted.decryptFailures);
-        }
-        if (persisted.snapshot && persisted.snapshot.byteLength > 0) {
-          const isCompactSnap =
-            persisted.snapshot.byteLength >= 3 &&
-            persisted.snapshot[0] === 0x5a &&
-            persisted.snapshot[1] === 0x53 &&
-            persisted.snapshot[2] === 0x01;
-          if (isCompactSnap) {
-            await callWorker({ type: 'applyCompactSnapshot', snapshot: persisted.snapshot });
-          } else {
-            await callWorker({ type: 'applyDelta', delta: persisted.snapshot });
+        await session.run(async () => {
+          const persisted = await loadRoomState(roomId, roomKey);
+          knownOpIdsRef.current = new Set(persisted.opIds);
+          if (!cancelled && persisted.decryptFailures > 0) {
+            setDecryptFailures((prev) => prev + persisted.decryptFailures);
           }
-        }
-        for (const delta of persisted.deltas) {
-          if (delta.byteLength > 0) {
-            await callWorker({ type: 'applyDelta', delta });
+          if (persisted.snapshot && persisted.snapshot.byteLength > 0) {
+            const isCompactSnap =
+              persisted.snapshot.byteLength >= 3 &&
+              persisted.snapshot[0] === 0x5a &&
+              persisted.snapshot[1] === 0x53 &&
+              persisted.snapshot[2] === 0x01;
+            if (isCompactSnap) {
+              const result = await callWorker<Extract<WorkerResponse, { type: 'applyCompactSnapshot' }>>({
+                type: 'applyCompactSnapshot', snapshot: persisted.snapshot,
+              });
+              if (!result.ok) throw new Error('Invalid local snapshot');
+            } else {
+              await callWorker({ type: 'applyDelta', delta: persisted.snapshot });
+            }
           }
-        }
-        if (persisted.undoState && persisted.undoState.byteLength > 0) {
-          await callWorker({ type: 'deserializeUndo', data: persisted.undoState });
-        }
+          for (const delta of persisted.deltas) {
+            if (delta.byteLength > 0) {
+              await callWorker({ type: 'applyDelta', delta });
+            }
+          }
+          if (persisted.undoState && persisted.undoState.byteLength > 0) {
+            const result = await callWorker<Extract<WorkerResponse, { type: 'deserializeUndo' }>>({
+              type: 'deserializeUndo', data: persisted.undoState,
+            });
+            if (!result.ok) throw new Error('Invalid local undo state');
+          }
+          if (persisted.decryptFailures > 0) throw new Error('Unreadable local data');
+        });
         const [textRes, statsRes, undoRes] = await Promise.all([
           callWorker<Extract<WorkerResponse, { type: 'getText' }>>({ type: 'getText' }),
           callWorker<Extract<WorkerResponse, { type: 'getStats' }>>({ type: 'getStats' }),
@@ -316,6 +337,8 @@ export function App() {
 
     return () => {
       cancelled = true;
+      session.close();
+      persistenceRef.current = null;
       worker.terminate();
       workerRef.current = null;
       for (const entry of pendingRef.current.values()) {
@@ -448,11 +471,7 @@ export function App() {
               });
               if (delRes.delta.byteLength > 0) {
                 transportRef.current?.broadcastDelta(delRes.delta);
-                try {
-                  await persistAndCompact(delRes.delta);
-                } catch (err) {
-                  console.error('Failed to persist delete delta:', err);
-                }
+                await persistAndCompact(delRes.delta);
               }
             }
             if (change.inserted.length > 0) {
@@ -463,11 +482,7 @@ export function App() {
               });
               if (insRes.delta.byteLength > 0) {
                 transportRef.current?.broadcastDelta(insRes.delta);
-                try {
-                  await persistAndCompact(insRes.delta);
-                } catch (err) {
-                  console.error('Failed to persist insert delta:', err);
-                }
+                await persistAndCompact(insRes.delta);
               }
             }
             deltaOffset += change.inserted.length - delLen;
@@ -499,12 +514,11 @@ export function App() {
     try {
       await navigator.clipboard.writeText(window.location.href);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      setTimeout(() => setCopied(false), 2500);
     } catch {
       setCopied(false);
     }
   }, []);
-
   const handleToggleOffline = useCallback(() => {
     setOffline((prev) => {
       const next = !prev;
@@ -611,6 +625,14 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {storageWarning && <div role="alert">{storageWarning}</div>}
+
+      {copied && (
+        <div className="room-link-toast" role="status" aria-live="polite">
+          Room link copied to clipboard!
+        </div>
+      )}
 
       <main className="workspace">
         <div className="editor-area">

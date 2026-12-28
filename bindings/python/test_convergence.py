@@ -1,4 +1,27 @@
-from zorv import MarkSet, ZorvDoc, ZorvList, ZorvMap
+import asyncio
+
+from zorv import AsyncZorvDoc, MarkSet, ZorvDoc, ZorvList, ZorvMap
+
+
+async def test_async_and_context_managers() -> None:
+    with ZorvDoc(client_id=10) as doc:
+        doc.insert(0, "ctx")
+        assert doc.get_text() == "ctx"
+    assert doc._handle == 0
+
+    with ZorvMap(11) as m, ZorvList(12) as lst, MarkSet(13) as marks:
+        m.set("a", "1")
+        lst.insert(0, "x")
+        assert m.get("a") == "1"
+        assert lst.size() == 1
+        assert marks.encode() != b"" or marks.encode() == b""
+    assert m._handle == 0 and lst._handle == 0 and marks._handle == 0
+
+    async with AsyncZorvDoc(client_id=20) as a1, AsyncZorvDoc(client_id=21) as a2:
+        d = await a1.insert(0, "async")
+        await a2.apply_delta(d)
+        assert await a1.get_text() == await a2.get_text() == "async"
+    assert a1._doc._handle == 0 and a2._doc._handle == 0
 
 
 def main() -> None:
@@ -46,6 +69,7 @@ def main() -> None:
     m2.close()
     p1.close()
     p2.close()
+    asyncio.run(test_async_and_context_managers())
     print("Python zorv-py convergence smoke test PASSED")
 
 

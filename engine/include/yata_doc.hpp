@@ -49,6 +49,9 @@ public:
         uint32_t len,
         std::vector<std::pair<ItemId, std::string>>* deleted_segments = nullptr
     );
+    static StateVector common_frontier(const std::vector<StateVector>& peer_frontiers);
+    size_t compact_tombstones(const StateVector& frontier);
+    size_t compact_tombstones(const std::vector<StateVector>& peer_frontiers);
     std::vector<uint8_t> compact_snapshot() const;
     std::vector<uint8_t> compact_snapshot(const StateVector& frontier) const;
     std::vector<uint8_t> compact_snapshot_at(const StateVector& safe_frontier) const;
@@ -63,7 +66,9 @@ private:
         std::optional<ItemId> left_origin;
         std::optional<ItemId> right_origin;
         std::string text;
+        uint32_t len = 0;
         bool is_deleted = false;
+        bool compacted = false;
         LeafNode* leaf = nullptr;
         size_t leaf_idx = 0;
         Block* parent_blk = nullptr;
@@ -72,11 +77,11 @@ private:
         std::vector<Block*> right_children;
 
         ItemId end_id() const {
-            return ItemId{id.client_id, id.clock + static_cast<uint32_t>(text.size() - 1)};
+            return ItemId{id.client_id, id.clock + len - 1};
         }
 
         size_t active_len() const {
-            return is_deleted ? 0 : text.size();
+            return is_deleted ? 0 : len;
         }
     };
 
@@ -121,6 +126,7 @@ private:
     size_t total_blocks_ = 0;
     size_t total_active_chars_ = 0;
     size_t total_tombstone_chars_ = 0;
+    size_t total_compacted_chars_ = 0;
 
     std::unordered_map<uint64_t, std::map<uint32_t, Block*>> client_blocks_;
     StateVector state_vector_;

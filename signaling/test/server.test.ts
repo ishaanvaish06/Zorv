@@ -33,6 +33,10 @@ function nextJsonMessage(ws: WebSocket): Promise<Record<string, unknown>> {
   });
 }
 
+async function waitForOpen(ws: WebSocket): Promise<void> {
+  await new Promise<void>((resolveOpen) => ws.once('open', () => resolveOpen()));
+}
+
 test('signaling server health, origin allowlist, room/signal relay, peer-left, and max peers', async () => {
   const port = 20000 + Math.floor(Math.random() * 10000);
   const child = spawn(process.execPath, [serverEntry], {
@@ -85,6 +89,113 @@ test('signaling server health, origin allowlist, room/signal relay, peer-left, a
     assert.deepEqual(await msgALeft, { type: 'peer-left', roomId: 'room-1', peerId: 'peer-b' });
 
     wsA.close();
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('signaling server handles malformed JSON and keeps the connection open', async () => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    await waitForHealth(port);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(ws);
+
+    ws.send('{not valid json');
+    assert.equal(ws.readyState, WebSocket.OPEN);
+
+    const roomPeers = nextJsonMessage(ws);
+    ws.send(JSON.stringify({ type: 'join-room', roomId: 'room-1', peerId: 'peer-a' }));
+    assert.deepEqual(await roomPeers, { type: 'room-peers', roomId: 'room-1', peers: [] });
+
+    ws.close();
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('signaling server ignores unknown message types', async () => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    await waitForHealth(port);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(ws);
+
+    const roomPeers = nextJsonMessage(ws);
+    ws.send(JSON.stringify({ type: 'join-room', roomId: 'room-1', peerId: 'peer-a' }));
+    assert.deepEqual(await roomPeers, { type: 'room-peers', roomId: 'room-1', peers: [] });
+
+    ws.send(JSON.stringify({ type: 'unknown-event', payload: 'test' }));
+    assert.equal(ws.readyState, WebSocket.OPEN);
+
+    // If the server had replied to the unknown event, that reply would arrive first.
+    const roomPeers2 = nextJsonMessage(ws);
+    ws.send(JSON.stringify({ type: 'join-room', roomId: 'room-2', peerId: 'peer-a' }));
+    assert.deepEqual(await roomPeers2, { type: 'room-peers', roomId: 'room-2', peers: [] });
+
+    ws.close();
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('signaling server manages room join, peer leave, and membership consistency', async () => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    await waitForHealth(port);
+
+    const wsA = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(wsA);
+    const aPeers = nextJsonMessage(wsA);
+    wsA.send(JSON.stringify({ type: 'join-room', roomId: 'room-1', peerId: 'peer-a' }));
+    assert.deepEqual(await aPeers, { type: 'room-peers', roomId: 'room-1', peers: [] });
+
+    const wsB = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(wsB);
+    const aJoined = nextJsonMessage(wsA);
+    const bPeers = nextJsonMessage(wsB);
+    wsB.send(JSON.stringify({ type: 'join-room', roomId: 'room-1', peerId: 'peer-b' }));
+    assert.deepEqual(await bPeers, { type: 'room-peers', roomId: 'room-1', peers: ['peer-a'] });
+    assert.deepEqual(await aJoined, { type: 'peer-joined', roomId: 'room-1', peerId: 'peer-b' });
+
+    const bLeft = nextJsonMessage(wsB);
+    wsA.close();
+    assert.deepEqual(await bLeft, { type: 'peer-left', roomId: 'room-1', peerId: 'peer-a' });
+
+    const wsC = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(wsC);
+    const cPeers = nextJsonMessage(wsC);
+    wsC.send(JSON.stringify({ type: 'join-room', roomId: 'room-1', peerId: 'peer-c' }));
+    assert.deepEqual(await cPeers, { type: 'room-peers', roomId: 'room-1', peers: ['peer-b'] });
+
+    wsB.close();
+    wsC.close();
   } finally {
     child.kill('SIGTERM');
   }
