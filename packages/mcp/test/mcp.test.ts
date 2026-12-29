@@ -132,6 +132,47 @@ async function runMcpSession(
   return responses;
 }
 
+test('tools/list exposes the list and close buffer input schemas', async () => {
+  const [response] = await runMcpSession([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
+  const { tools } = response.result as {
+    tools: Array<{
+      name: string;
+      inputSchema: { type: string; properties: Record<string, { type: string }>; required?: string[] };
+    }>;
+  };
+  const list = tools.find((tool) => tool.name === 'zorv_list_buffers');
+  const close = tools.find((tool) => tool.name === 'zorv_close_buffer');
+  assert.ok(list, 'missing zorv_list_buffers');
+  assert.ok(close, 'missing zorv_close_buffer');
+  assert.equal(list.inputSchema.type, 'object');
+  assert.deepEqual(list.inputSchema.properties, {});
+  assert.deepEqual(list.inputSchema.required ?? [], []);
+  assert.equal(close.inputSchema.type, 'object');
+  assert.equal(close.inputSchema.properties.roomId.type, 'string');
+  assert.deepEqual(close.inputSchema.required, ['roomId']);
+});
+
+test('zorv_list_buffers tracks open rooms and zorv_close_buffer clears only the selected room', async () => {
+  const responses = await runMcpSession([
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'zorv_list_buffers' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'zorv_open_buffer', arguments: { roomId: 'a', initialText: 'old' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'zorv_open_buffer', arguments: { roomId: 'b' } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'zorv_list_buffers', arguments: {} } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'zorv_close_buffer', arguments: { roomId: 'a' } } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'zorv_list_buffers' } },
+    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'zorv_close_buffer', arguments: { roomId: 'a' } } },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'zorv_open_buffer', arguments: { roomId: 'a' } } },
+  ]);
+  const results = responses.map((response) => response.result as { content: Array<{ text: string }>; isError?: boolean });
+  assert.deepEqual(JSON.parse(results[0].content[0].text), []);
+  assert.deepEqual(JSON.parse(results[3].content[0].text), ['a', 'b']);
+  assert.equal(results[4].content[0].text, 'closed:a');
+  assert.deepEqual(JSON.parse(results[5].content[0].text), ['b']);
+  assert.equal(results[6].isError, true);
+  assert.match(results[6].content[0].text, /Buffer not open/);
+  assert.equal(results[7].content[0].text, '');
+});
+
 test('multi-agent presence, section leases, conflict enforcement, and release work via ZorvMap', async () => {
   const responses = await runMcpSession([
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },

@@ -57,6 +57,14 @@ const TOOLS = [
     },
   },
   {
+    name: 'zorv_list_buffers',
+    description: 'List the room IDs of all open buffers as a JSON array',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
     name: 'zorv_read_buffer',
     description: 'Read the current converged text of a CRDT buffer',
     inputSchema: {
@@ -322,6 +330,12 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     }
     return {
       content: [{ type: 'text', text: room.doc.getText() }],
+    };
+  }
+
+  if (name === 'zorv_list_buffers') {
+    return {
+      content: [{ type: 'text', text: JSON.stringify([...rooms.keys()]) }],
     };
   }
 
