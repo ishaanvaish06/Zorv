@@ -172,6 +172,22 @@ def _get_lib() -> ZorvLib:
     return _shared_lib
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    """Read an unsigned 64-bit varint and return the value and next offset."""
+    value = 0
+    for shift in range(0, 64, 7):
+        if pos >= len(buf):
+            raise ValueError("Truncated varint")
+        byte = buf[pos]
+        pos += 1
+        if shift == 63 and byte > 1:
+            raise ValueError("Varint overflow")
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+    raise ValueError("Varint exceeds max length")
+
+
 class ZorvDoc:
     def __init__(self, client_id: int = 1) -> None:
         self._handle = 0
@@ -249,6 +265,21 @@ class ZorvDoc:
         handle = self._require_open()
         n = self._lib.doc_get_state_vector(handle)
         return self._read_out(handle, n)
+
+    def inspect_state_vector(self) -> dict[int, int]:
+        """Return a snapshot mapping each client ID to its last known zero-based clock."""
+        data = self.get_state_vector()
+        count, pos = _read_varint(data, 0)
+        clocks: dict[int, int] = {}
+        for _ in range(count):
+            client_id, pos = _read_varint(data, pos)
+            clock, pos = _read_varint(data, pos)
+            if clock > 0xFFFFFFFF:
+                raise ValueError("State vector clock overflow")
+            clocks[client_id] = clock
+        if pos != len(data):
+            raise ValueError("Trailing bytes in state vector")
+        return clocks
 
     def encode_delta(self, remote_sv: bytes = b"") -> bytes:
         handle = self._require_open()
@@ -368,6 +399,11 @@ class AsyncZorvDoc:
     async def get_state_vector(self) -> bytes:
         async with self._lock:
             return await asyncio.to_thread(self._doc.get_state_vector)
+
+    async def inspect_state_vector(self) -> dict[int, int]:
+        """Return a snapshot mapping each client ID to its last known zero-based clock."""
+        async with self._lock:
+            return await asyncio.to_thread(self._doc.inspect_state_vector)
 
     async def encode_delta(self, remote_sv: bytes = b"") -> bytes:
         async with self._lock:
@@ -760,35 +796,17 @@ class MarkSet:
         if not ptr:
             return []
         buf = ctypes.string_at(ptr, n)
-        pos = 0
-
-        def read_varint() -> int:
-            nonlocal pos
-            res, shift = 0, 0
-            for i in range(10):
-                if pos >= len(buf):
-                    raise ValueError("Truncated varint")
-                b = buf[pos]
-                pos += 1
-                if i == 9 and (b & 0xFE) != 0:
-                    raise ValueError("Varint overflow")
-                res |= (b & 0x7F) << shift
-                if (b & 0x80) == 0:
-                    return res
-                shift += 7
-            raise ValueError("Varint exceeds max length")
-
-        count = read_varint()
+        count, pos = _read_varint(buf, 0)
         out: list[MarkEntry] = []
         for _ in range(count):
-            s_idx = read_varint()
-            e_idx = read_varint()
-            a_len = read_varint()
+            s_idx, pos = _read_varint(buf, pos)
+            e_idx, pos = _read_varint(buf, pos)
+            a_len, pos = _read_varint(buf, pos)
             if a_len > len(buf) - pos:
                 raise ValueError("Truncated mark attr")
             attr = buf[pos : pos + a_len].decode("utf-8")
             pos += a_len
-            v_len = read_varint()
+            v_len, pos = _read_varint(buf, pos)
             if v_len > len(buf) - pos:
                 raise ValueError("Truncated mark value")
             val = buf[pos : pos + v_len].decode("utf-8")

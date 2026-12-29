@@ -118,6 +118,25 @@ def test_sync_lifecycle_and_zero_leaks() -> None:
         assert d.closed and not d._finalizer.alive
 
 
+def test_inspect_state_vector() -> None:
+    with open_doc(300) as a, open_doc(42) as b:
+        assert a.inspect_state_vector() == {}
+        # Both client ID 300 and the zero-based clock 129 span multiple bytes.
+        a.insert(0, "x" * 130)
+        assert a.inspect_state_vector() == {300: 129}
+        b.insert(0, "y")
+        a.sync_with(b)
+
+        encoded = a.get_state_vector()
+        clocks = a.inspect_state_vector()
+        assert clocks == b.inspect_state_vector() == {300: 129, 42: 0}
+        clocks.clear()
+        assert a.get_state_vector() == encoded
+        assert a.inspect_state_vector() == {300: 129, 42: 0}
+
+    _assert_raises(RuntimeError, a.inspect_state_vector)
+
+
 def test_state_vector_sync_helpers() -> None:
     with open_doc(1) as a, open_doc(2) as b, open_doc(3) as c:
         a.insert(0, "hello")
@@ -164,6 +183,7 @@ async def test_async_and_context_managers() -> None:
         d = await a1.insert(0, "async")
         await a2.apply_delta(d)
         assert await a1.get_text() == await a2.get_text() == "async"
+        assert await a1.inspect_state_vector() == await a2.inspect_state_vector() == {20: 4}
 
         # Concurrent async edits on the same doc are serialized safely by asyncio.Lock
         await asyncio.gather(
@@ -178,6 +198,7 @@ async def test_async_and_context_managers() -> None:
     assert a1.closed and a2.closed
     assert a1._doc._handle == 0 and a2._doc._handle == 0
     await _assert_raises_async(RuntimeError, a1.get_text())
+    await _assert_raises_async(RuntimeError, a1.inspect_state_vector())
 
     # Async multi-peer sync + open_async_doc exception cleanup
     async with open_async_doc(30) as p1, open_async_doc(31) as p2, open_async_doc(32) as p3:
@@ -252,6 +273,7 @@ def main() -> None:
     p2.close()
 
     test_sync_lifecycle_and_zero_leaks()
+    test_inspect_state_vector()
     test_state_vector_sync_helpers()
     asyncio.run(test_async_and_context_managers())
     print("Python zorv-py convergence and lifecycle tests PASSED")
