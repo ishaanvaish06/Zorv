@@ -9,9 +9,11 @@
     "test": "tsc test/server.test.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck && node --test .test-dist/server.test.js && rm -rf .test-dist"
   },
   "dependencies": {
+    "jsonwebtoken": "^9.0.3",
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.0.0",
     "@types/ws": "^8.5.14",
     "typescript": "^5.7.0"

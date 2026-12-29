@@ -148,3 +148,48 @@ Measured with `node --expose-gc benchmarks/run_bench.mjs` (Node.js v26.14.0, com
 | Trace C: 2-Peer Anti-Entropy Merge (10k ops) | Yjs (JS) | 446,694 | 21.00 | 1356.53 | 129,063 | 0.0124 |
 
 Raw CSV data is stored in [benchmarks/results.csv](./benchmarks/results.csv).
+
+### Optional signaling room authentication
+
+The signaling server supports optional JWT-based room authentication.
+Authentication is disabled by default for local development.
+
+| Environment variable | Description | Default |
+| --- | --- | --- |
+| `AUTH_ENABLED` | Enable room authentication | `false` |
+| `AUTH_SECRET` | Shared HS256 signing secret | Unset |
+
+To enable authentication:
+
+```bash
+AUTH_ENABLED=true AUTH_SECRET="$(openssl rand -hex 32)" npm start
+```
+
+When authentication is enabled, clients must include a signed JWT
+in their `join-room` message:
+
+```json
+{
+  "type": "join-room",
+  "roomId": "room-1",
+  "peerId": "peer-a",
+  "token": "<signed-jwt>"
+}
+```
+
+Tokens must use HS256 and contain a matching `roomId` claim
+and a valid expiration (`exp`) claim.
+
+Missing, invalid, expired, or mismatched tokens are rejected
+with WebSocket close code `1008`.
+
+The server refuses to start if authentication is enabled
+without a signing secret.
+
+Generate tokens in a trusted backend. Never expose the signing
+secret to browser clients or commit it to version control.
+Use secure WebSocket connections (WSS) in production.
+
+Authentication is enforced when joining or switching rooms.
+Token issuance, frontend integration, and continuous session
+expiration enforcement are outside the scope of this feature.
