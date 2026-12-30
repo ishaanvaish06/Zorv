@@ -166,6 +166,9 @@ export function App() {
   }, [switchRoom]);
 
   const deleteDocument = useCallback(async (targetRoomId: string) => {
+    if (!window.confirm('Delete the local copy of "' + targetRoomId + '"? This cannot be undone.')) {
+      return;
+    }
     try {
       await clearRoom(targetRoomId);
     } catch {
@@ -808,7 +811,7 @@ export function App() {
             <div className="docs-drawer" role="region" aria-label="Local documents">
               <div className="docs-drawer-header">
                 <strong>Local Documents</strong>
-                <button type="button" className="btn" onClick={createNewDocument}>
+                <button type="button" className="btn" aria-label="New document" onClick={createNewDocument}>
                   + New
                 </button>
               </div>
