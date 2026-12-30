@@ -92,4 +92,21 @@ export class PostgresPersistenceAdapter implements PersistenceAdapter {
     );
     return res.rows.map((r) => new Uint8Array(r.data));
   }
+
+  async deleteRoom(roomId: string): Promise<void> {
+    await this.init();
+    // One statement, so both deletes are atomic even when the client is a connection pool.
+    await this.client.query(
+      'WITH deleted_deltas AS (DELETE FROM zorv_deltas WHERE room_id = $1) DELETE FROM zorv_snapshots WHERE room_id = $1',
+      [roomId],
+    );
+  }
+
+  async listRooms(): Promise<string[]> {
+    await this.init();
+    const res = await this.client.query<{ room_id: string }>(
+      'SELECT room_id FROM zorv_snapshots UNION SELECT room_id FROM zorv_deltas',
+    );
+    return res.rows.map((r) => r.room_id);
+  }
 }
