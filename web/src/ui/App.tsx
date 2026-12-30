@@ -166,6 +166,9 @@ export function App() {
   }, [switchRoom]);
 
   const deleteDocument = useCallback(async (targetRoomId: string) => {
+    if (!window.confirm('Delete the local copy of "' + targetRoomId + '"? This cannot be undone.')) {
+      return;
+    }
     try {
       await clearRoom(targetRoomId);
     } catch {
