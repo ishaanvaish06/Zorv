@@ -1448,6 +1448,157 @@ void test_incremental_delta_malformed_fuzz(TestRunner& tr) {
     check_rejected(trailing);
 }
 
+void test_zorv_map_crdt_and_incremental_codec(TestRunner& tr) {
+    using crdt::MapEntry;
+    using crdt::ZorvMap;
+    namespace codec = crdt::codec;
+
+    ZorvMap a(1);
+    ZorvMap b(2);
+
+    a.set("title", "hello");
+    a.set("author", "alice");
+    a.set("draft", "true");
+    CHECK(tr, a.size() == 3 && !a.empty());
+    CHECK(tr, a.keys() == std::vector<std::string>({"author", "draft", "title"}));
+
+    const auto full_delta = codec::encode_map_delta(a);
+    uint32_t applied = 0;
+    CHECK(tr, codec::apply_map_delta(b, full_delta, &applied) && applied == 3);
+    CHECK(tr, b.active_entries() == a.active_entries());
+
+    // Incremental delta after a single update should be strictly smaller than full delta
+    const auto b_sv_bytes = codec::encode_map_state_vector(b.state_vector());
+    const auto decoded_sv = codec::decode_map_state_vector(b_sv_bytes);
+    CHECK(tr, decoded_sv.has_value() && *decoded_sv == b.state_vector());
+
+    a.set("title", "hello-v2");
+    const auto inc_delta = codec::encode_map_delta_since(a, *decoded_sv);
+    const auto full_after = codec::encode_map_delta(a);
+    CHECK(tr, inc_delta.size() < full_after.size());
+
+    uint32_t inc_applied = 0;
+    CHECK(tr, codec::apply_map_delta(b, inc_delta, &inc_applied) && inc_applied == 1);
+    CHECK(tr, b.get("title") == std::optional<std::string>("hello-v2"));
+
+    // Idempotent re-application changes nothing
+    uint32_t replay_applied = 99;
+    CHECK(tr, codec::apply_map_delta(b, inc_delta, &replay_applied) && replay_applied == 0);
+
+    // Clear + tombstone compaction
+    auto removed = a.clear();
+    CHECK(tr, removed.size() == 3 && a.empty() && a.tombstone_count() == 3);
+    CHECK(tr, b.merge(a) == 3 && b.empty());
+    const uint64_t safe_ts = a.clock();
+    CHECK(tr, a.compact_tombstones(safe_ts) == 3 && a.tombstone_count() == 0);
+
+    // Deterministic tie-breaker when timestamp & client_id match (delete wins over active)
+    ZorvMap t1(7), t2(7);
+    MapEntry active_e{"k", "val", 10, 99, false};
+    MapEntry deleted_e{"k", "", 10, 99, true};
+    t1.integrate(active_e);
+    t1.integrate(deleted_e);
+    t2.integrate(deleted_e);
+    t2.integrate(active_e);
+    CHECK(tr, !t1.has("k") && !t2.has("k"));
+
+    // Malformed / truncated binary payloads must fail closed without mutating target map
+    ZorvMap clean(3);
+    clean.set("safe", "1");
+    for (size_t cut = 0; cut < full_delta.size(); ++cut) {
+        std::vector<uint8_t> truncated(full_delta.begin(), full_delta.begin() + static_cast<std::ptrdiff_t>(cut));
+        CHECK(tr, !codec::apply_map_delta(clean, truncated));
+    }
+    auto with_trailing = full_delta;
+    with_trailing.push_back(0x42);
+    CHECK(tr, !codec::apply_map_delta(clean, with_trailing));
+    CHECK(tr, clean.size() == 1 && clean.get("safe") == std::optional<std::string>("1"));
+}
+
+void test_fuzz_zorv_map_concurrent_convergence(TestRunner& tr) {
+    using crdt::ZorvMap;
+    namespace codec = crdt::codec;
+
+    constexpr size_t kPeers = 5;
+    constexpr size_t kRounds = 400;
+    std::mt19937_64 rng(0x5A012B166ULL);
+
+    std::vector<ZorvMap> peers;
+    peers.reserve(kPeers);
+    for (size_t i = 0; i < kPeers; ++i) {
+        peers.emplace_back(static_cast<uint64_t>(i + 1));
+    }
+
+    const std::vector<std::string> key_pool = {
+        "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "meta:cursor", "meta:lease"
+    };
+
+    struct Packet {
+        size_t to;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Packet> in_flight;
+
+    for (size_t round = 0; round < kRounds; ++round) {
+        const size_t actor = static_cast<size_t>(rng() % kPeers);
+        const std::string& key = key_pool[static_cast<size_t>(rng() % key_pool.size())];
+        const uint64_t op_roll = rng() % 20;
+
+        if (op_roll < 12) {
+            peers[actor].set(key, "v" + std::to_string(round) + "_p" + std::to_string(actor));
+        } else if (op_roll < 18) {
+            peers[actor].erase(key);
+        } else {
+            peers[actor].clear();
+        }
+
+        // Queue out-of-order and occasionally duplicated incremental deltas
+        const size_t target = static_cast<size_t>(rng() % kPeers);
+        if (target != actor) {
+            auto sv_wire = codec::encode_map_state_vector(peers[target].state_vector());
+            auto sv_opt = codec::decode_map_state_vector(sv_wire);
+            CHECK(tr, sv_opt.has_value());
+            auto delta = codec::encode_map_delta_since(peers[actor], *sv_opt);
+            in_flight.push_back(Packet{target, delta});
+            if ((rng() % 5) == 0) {
+                in_flight.push_back(Packet{target, delta});
+            }
+        }
+
+        if (!in_flight.empty() && (rng() % 2) == 0) {
+            const size_t pick = static_cast<size_t>(rng() % in_flight.size());
+            const auto pkt = in_flight[pick];
+            in_flight[pick] = in_flight.back();
+            in_flight.pop_back();
+            CHECK(tr, codec::apply_map_delta(peers[pkt.to], pkt.bytes));
+        }
+    }
+
+    // Drain remaining shuffled packets
+    std::shuffle(in_flight.begin(), in_flight.end(), rng);
+    for (const auto& pkt : in_flight) {
+        CHECK(tr, codec::apply_map_delta(peers[pkt.to], pkt.bytes));
+    }
+
+    // Final star-topology incremental sync so all peers observe every update
+    for (size_t i = 1; i < kPeers; ++i) {
+        auto d = codec::encode_map_delta_since(peers[i], peers[0].state_vector());
+        CHECK(tr, codec::apply_map_delta(peers[0], d));
+    }
+    for (size_t i = 1; i < kPeers; ++i) {
+        auto d = codec::encode_map_delta_since(peers[0], peers[i].state_vector());
+        CHECK(tr, codec::apply_map_delta(peers[i], d));
+    }
+
+    const auto expected_active = peers[0].active_entries();
+    const auto expected_all = peers[0].all_entries();
+    for (size_t i = 1; i < kPeers; ++i) {
+        CHECK(tr, peers[i].active_entries() == expected_active);
+        CHECK(tr, peers[i].all_entries() == expected_all);
+        CHECK(tr, peers[i].size() == expected_active.size());
+    }
+}
+
 void test_tombstone_gc_coalescing_and_reclaim(TestRunner& tr) {
     YataDoc a(1);
     YataDoc b(2);
@@ -1610,6 +1761,8 @@ void test_format_header_forward_compatibility(TestRunner& tr) { YataDoc src(42);
     tr.run("zorv_list_50k_stress", [&] { test_zorv_list_50k_stress(tr); });
     tr.run("incremental_delta_compactness_and_roundtrip", [&] { test_incremental_delta_compactness_and_roundtrip(tr); });
     tr.run("incremental_delta_malformed_fuzz", [&] { test_incremental_delta_malformed_fuzz(tr); });
+    tr.run("zorv_map_crdt_and_incremental_codec", [&] { test_zorv_map_crdt_and_incremental_codec(tr); });
+    tr.run("fuzz_zorv_map_concurrent_convergence", [&] { test_fuzz_zorv_map_concurrent_convergence(tr); });
     tr.run("tombstone_gc_coalescing_and_reclaim", [&] { test_tombstone_gc_coalescing_and_reclaim(tr); });
     tr.run("fuzz_tombstone_gc_concurrent_resplits", [&] { test_fuzz_tombstone_gc_concurrent_resplits(tr); });
 

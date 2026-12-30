@@ -389,3 +389,24 @@ test('ZorvDoc randomized multi-peer concurrent edits, out-of-order delivery, and
     }
   }
 });
+
+test('checksum depends on visible UTF-8 text, not edit history', async () => {
+  const a = await ZorvDoc.create(1n);
+  const b = await ZorvDoc.create(2n);
+  try {
+    assert.equal(a.checksum(), 0x811c9dc5);
+    a.insert(0, 'hello');
+    assert.equal(a.checksum(), 0x4f9f2cab);
+    a.delete(0, 5);
+    a.insert(0, 'café😀');
+    b.insert(0, 'café');
+    b.insert(4, '😀');
+    assert.equal(a.checksum(), 0x017b3e54);
+    assert.equal(a.checksum(), b.checksum());
+    b.delete(4, 2);
+    assert.notEqual(a.checksum(), b.checksum());
+  } finally {
+    a.destroy();
+    b.destroy();
+  }
+});

@@ -125,6 +125,53 @@ function encodeFrame(tag: number, payload: Uint8Array): Uint8Array {
 
 type OutputFormat = 'text' | 'json';
 
+const HELP_TEXT = `Usage:
+  zorv <file> [options]
+  zorv export <share-url|ws-url> --out <file> [options]
+
+Commands:
+  export    Export the current document state from an active room
+
+Options:
+  --url <web-url>         Base URL of the Zorv web app (default: http://localhost:5173)
+  --host <addr>           Interface address to bind (default: 127.0.0.1)
+  --port <num>            WebSocket port to bind (default: 8080)
+  --relay <wss-url>       External WebSocket relay URL to embed in the share link
+  --no-color              Disable ANSI colors in terminal output
+  --read-only             Receive remote updates without broadcasting local edits
+  --format <text|json>    Output format (default: text)
+  -h, --help              Show this help message
+
+Export options:
+  -o, --out <file>        Output file path (required)
+  --key <base64url-key>   Decryption key (read from share URL hash when omitted)
+  --timeout <ms>          Timeout in milliseconds (default: 5000)
+  --format <text|json>    Output format (default: text)
+
+Examples:
+  zorv notes.md
+  zorv notes.md --port 8080 --read-only --format json
+  zorv notes.md --relay wss://relay.example.com
+  zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md`;
+
+const EXPORT_HELP_TEXT = `Usage:
+  zorv export <share-url|ws-url> --out <file> [options]
+
+Options:
+  -o, --out <file>        Output file path (required)
+  --key <base64url-key>   Decryption key (read from share URL hash when omitted)
+  --timeout <ms>          Timeout in milliseconds (default: 5000)
+  --format <text|json>    Output format (default: text)
+  -h, --help              Show this help message
+
+Examples:
+  zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md
+  zorv export ws://localhost:8080 --key <base64url-key> --out notes.md`;
+
+function isHelpFlag(arg: string): boolean {
+  return arg === '--help' || arg === '-h';
+}
+
 function parseArgs(argv: string[]): {
   filePath: string;
   baseUrl: string;
@@ -331,7 +378,15 @@ async function runExport(argv: string[]): Promise<void> {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === 'export') {
+    if (argv.slice(1).some(isHelpFlag)) {
+      console.log(EXPORT_HELP_TEXT);
+      return;
+    }
     await runExport(argv.slice(1));
+    return;
+  }
+  if (argv.some(isHelpFlag)) {
+    console.log(HELP_TEXT);
     return;
   }
 

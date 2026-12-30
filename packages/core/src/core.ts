@@ -299,6 +299,16 @@ export class ZorvDoc {
     return textDecoder.decode(this.mod.HEAPU8.subarray(ptr, ptr + len));
   }
 
+  /** Unsigned FNV-1a over visible UTF-8 bytes. Equal checksums do not prove identical CRDT state. */
+  checksum(): number {
+    this.ensureHandle();
+    let hash = 0x811c9dc5;
+    for (const byte of this.getUtf8BytesView()) {
+      hash = Math.imul(hash ^ byte, 0x01000193);
+    }
+    return hash >>> 0;
+  }
+
   getStateVector(): Uint8Array {
     const handle = this.ensureHandle();
     const outLen = this.mod._doc_get_state_vector(handle);

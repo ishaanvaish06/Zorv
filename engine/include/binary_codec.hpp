@@ -38,8 +38,12 @@ std::optional<Operation> decode_operation(std::span<const uint8_t> data);
 std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_sv);
 bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count = nullptr);
 
+std::vector<uint8_t> encode_map_entries(const std::vector<MapEntry>& entries);
 std::vector<uint8_t> encode_map_delta(const ZorvMap& map);
-bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data);
+std::vector<uint8_t> encode_map_delta_since(const ZorvMap& map, const MapStateVector& remote_sv);
+bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data, uint32_t* applied_count = nullptr);
+std::vector<uint8_t> encode_map_state_vector(const MapStateVector& sv);
+std::optional<MapStateVector> decode_map_state_vector(std::span<const uint8_t> data);
 
 std::vector<uint8_t> encode_list_delta(const ZorvList& list);
 bool apply_list_delta(ZorvList& list, std::span<const uint8_t> data);

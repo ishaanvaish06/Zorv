@@ -752,8 +752,7 @@ bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrat
     return apply_legacy_delta(doc, data, integrated_count);
 }
 
-std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
-    auto entries = map.all_entries();
+std::vector<uint8_t> encode_map_entries(const std::vector<MapEntry>& entries) {
     size_t capacity = saturating_add(2, varint_size_u64(static_cast<uint64_t>(entries.size())));
     for (const auto& e : entries) {
         capacity = saturating_add(capacity, string_size(e.key));
@@ -781,7 +780,15 @@ std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
     return out;
 }
 
-bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data) {
+std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
+    return encode_map_entries(map.all_entries());
+}
+
+std::vector<uint8_t> encode_map_delta_since(const ZorvMap& map, const MapStateVector& remote_sv) {
+    return encode_map_entries(map.diff_entries(remote_sv));
+}
+
+bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data, uint32_t* applied_count) {
     if (!read_container_header(data, ContainerTag::MapDelta)) {
         return false;
     }
@@ -810,10 +817,55 @@ bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data) {
     if (!data.empty()) {
         return false;
     }
+    uint32_t applied = 0;
     for (const auto& e : parsed) {
-        map.integrate(e);
+        if (map.integrate(e)) {
+            ++applied;
+        }
+    }
+    if (applied_count != nullptr) {
+        *applied_count = applied;
     }
     return true;
+}
+
+std::vector<uint8_t> encode_map_state_vector(const MapStateVector& sv) {
+    size_t capacity = varint_size_u64(static_cast<uint64_t>(sv.size()));
+    for (const auto& [cid, ts] : sv) {
+        capacity = saturating_add(capacity, varint_size_u64(cid));
+        capacity = saturating_add(capacity, varint_size_u64(ts));
+    }
+    std::vector<uint8_t> out;
+    out.reserve(capacity);
+    write_varint_u64(out, static_cast<uint64_t>(sv.size()));
+    for (const auto& [cid, ts] : sv) {
+        write_varint_u64(out, cid);
+        write_varint_u64(out, ts);
+    }
+    return out;
+}
+
+std::optional<MapStateVector> decode_map_state_vector(std::span<const uint8_t> data) {
+    uint64_t count = 0;
+    if (!read_varint_u64(data, count) || !batch_count_fits(count, data, 2)) {
+        return std::nullopt;
+    }
+    MapStateVector sv;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t cid = 0;
+        uint64_t ts = 0;
+        if (!read_varint_u64(data, cid) || !read_varint_u64(data, ts)) {
+            return std::nullopt;
+        }
+        auto& cur = sv[cid];
+        if (ts > cur) {
+            cur = ts;
+        }
+    }
+    if (!data.empty()) {
+        return std::nullopt;
+    }
+    return sv;
 }
 
 std::vector<uint8_t> encode_list_delta(const ZorvList& list) {

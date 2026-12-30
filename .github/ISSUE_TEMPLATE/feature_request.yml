@@ -1,0 +1,46 @@
+name: Feature Request
+description: Suggest a new feature or enhancement for Zorv
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement! Please read [Contributing.md](https://github.com/ishaanvaish06/Zorv/blob/main/Contributing.md) before opening an issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Zorv does this feature apply to?
+      options:
+        - engine (C++20 / WASM)
+        - signaling
+        - web (Frontend / CodeMirror / Worker)
+        - benchmarks
+        - docs / CI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What problem does this solve or why is this feature needed?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any alternative approaches or workarounds you've considered.

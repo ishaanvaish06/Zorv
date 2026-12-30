@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Zorv
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please read [Contributing.md](https://github.com/ishaanvaish06/Zorv/blob/main/Contributing.md) before opening an issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Zorv is affected?
+      options:
+        - engine (C++20 / WASM)
+        - signaling
+        - web (Frontend / CodeMirror / Worker)
+        - benchmarks
+        - docs / CI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what the bug is.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Steps to reproduce the behavior.
+      placeholder: |
+        1. Go to '...'
+        2. Run '...'
+        3. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, browser, compiler/Emscripten/Node versions, etc.
+      placeholder: |
+        - OS: [e.g. Ubuntu 24.04]
+        - Browser: [e.g. Chrome 131]
+        - Compiler / Node: [e.g. emcc 3.1.x, Node 20]
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Logs, screenshots, or any other context about the problem.
