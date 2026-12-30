@@ -16,6 +16,14 @@
 
 namespace crdt {
 
+struct CompactionReport {
+    size_t compacted_chars = 0;
+    size_t reclaimed_bytes = 0;
+    size_t coalesced_blocks = 0;
+    size_t remaining_tombstone_chars = 0;
+    size_t remaining_blocks = 0;
+};
+
 class YataDoc {
 public:
     explicit YataDoc(uint64_t client_id = 1);
@@ -50,8 +58,12 @@ public:
         std::vector<std::pair<ItemId, std::string>>* deleted_segments = nullptr
     );
     static StateVector common_frontier(const std::vector<StateVector>& peer_frontiers);
+    bool can_compact_tombstones(const StateVector& frontier) const;
     size_t compact_tombstones(const StateVector& frontier);
     size_t compact_tombstones(const std::vector<StateVector>& peer_frontiers);
+    size_t coalesce_compacted_tombstones();
+    CompactionReport gc_tombstones(const StateVector& frontier);
+    CompactionReport gc_tombstones(const std::vector<StateVector>& peer_frontiers);
     std::vector<uint8_t> compact_snapshot() const;
     std::vector<uint8_t> compact_snapshot(const StateVector& frontier) const;
     std::vector<uint8_t> compact_snapshot_at(const StateVector& safe_frontier) const;

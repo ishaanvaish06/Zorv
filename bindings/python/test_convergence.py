@@ -225,6 +225,63 @@ async def test_async_and_context_managers() -> None:
         pass
     assert leaked_async is not None and leaked_async.closed
 
+    # AsyncZorvSession: async with lifecycle, queued non-blocking delta application, metadata, sync
+    from zorv import AsyncZorvSession, SessionStats, open_async_session
+
+    async with (
+        AsyncZorvSession(client_id=40, room_id="room-alpha", initial_text="hello") as s1,
+        open_async_session(client_id=41, room_id="room-alpha") as s2,
+    ):
+        assert s1.room_id == "room-alpha"
+        assert await s1.get_text() == "hello"
+        base_delta = await s1.encode_delta()
+        d_edit = await s1.insert(5, " session")
+
+        await s2.enqueue_delta(base_delta)
+        await s2.enqueue_delta(d_edit)
+        pending_stats = await s2.stats()
+        assert isinstance(pending_stats, SessionStats)
+        assert pending_stats.pending_deltas == 2
+
+        applied = await s2.flush()
+        assert applied > 0
+        assert await s2.get_text() == "hello session"
+        after_stats = await s2.stats()
+        assert after_stats.pending_deltas == 0
+        assert after_stats.applied_deltas == 2
+        assert after_stats.text_length == len("hello session")
+
+        # Batch apply_deltas + bidirectional sync_with
+        d_more = await s2.insert(0, "[s2] ")
+        assert await s1.apply_deltas([d_more]) > 0
+        await s1.insert(0, "[s1] ")
+        sync_res = await s1.sync_with(s2)
+        assert sync_res.sent_ops > 0
+        assert await s1.get_text() == await s2.get_text()
+
+        # Session metadata CRDT sync
+        await s1.set_meta("cursor", "12")
+        assert await s1.get_meta("cursor") == "12"
+        assert await s2.apply_meta_delta(await s1.encode_meta_delta())
+        assert await s2.get_meta("cursor") == "12"
+        await s1.delete_meta("cursor")
+        assert await s1.get_meta("cursor") is None
+
+    assert s1.closed and s2.closed
+    await _assert_raises_async(RuntimeError, s1.get_text())
+    await _assert_raises_async(RuntimeError, s2.flush())
+
+    # Exception inside AsyncZorvSession still cleans up both doc and meta handles
+    leaked_session: AsyncZorvSession | None = None
+    try:
+        async with open_async_session(client_id=42, room_id="room-err") as err_s:
+            leaked_session = err_s
+            await err_s.insert(0, "boom")
+            raise ValueError("session fail")
+    except ValueError:
+        pass
+    assert leaked_session is not None and leaked_session.closed
+
 
 def main() -> None:
     p1 = ZorvDoc(client_id=1)

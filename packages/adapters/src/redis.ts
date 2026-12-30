@@ -7,6 +7,7 @@ export interface RedisMultiLike {
 }
 
 export interface RedisClientLike {
+  ping?(): Promise<string>;
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<unknown>;
   del(...keys: string[]): Promise<unknown>;
@@ -29,6 +30,18 @@ export class RedisPersistenceAdapter implements PersistenceAdapter {
   constructor(client: RedisClientLike, prefix = 'zorv') {
     this.client = client;
     this.prefix = prefix;
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      if (this.client.ping) {
+        return (await this.client.ping()) === 'PONG';
+      }
+      await this.client.get(`${this.prefix}:health`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private snapKey(roomId: string): string {

@@ -113,6 +113,9 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
   };
 
   const adapter = new RedisPersistenceAdapter(mockRedis);
+  assert.equal(await adapter.ping(), true);
+  assert.equal(kv.size, 0);
+  assert.equal(lists.size, 0);
   assert.equal(await adapter.loadSnapshot('r1'), null);
 
   const d1 = new Uint8Array([10, 20]);
@@ -239,4 +242,34 @@ test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and 
   assert.deepEqual(await adapter.getDeltasSince('room-pg', 0), []);
 
   await checkRoomManagement(adapter);
+});
+
+test('Redis ping uses the native command when available and handles disconnects', async () => {
+  const client = {
+    async ping() { return 'PONG'; },
+    async get() { throw new Error('unexpected read'); },
+    async set() {},
+    async del() {},
+    async rpush() { return 0; },
+    async lrange() { return []; },
+  };
+  const adapter = new RedisPersistenceAdapter(client);
+  assert.equal(await adapter.ping(), true);
+  client.ping = async () => { throw new Error('disconnected'); };
+  assert.equal(await adapter.ping(), false);
+});
+
+test('Postgres ping checks connectivity without initializing tables', async () => {
+  const queries: string[] = [];
+  const client: PostgresClientLike = {
+    async query(sql) {
+      queries.push(sql);
+      return { rows: [] };
+    },
+  };
+  const adapter = new PostgresPersistenceAdapter(client);
+  assert.equal(await adapter.ping(), true);
+  assert.deepEqual(queries, ['SELECT 1']);
+  client.query = async () => { throw new Error('disconnected'); };
+  assert.equal(await adapter.ping(), false);
 });

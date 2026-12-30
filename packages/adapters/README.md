@@ -2,19 +2,20 @@
 
 Persistence adapters for Zorv. Each adapter stores a room snapshot and the ordered deltas that follow it, so a room can be restored after a restart.
 
-The package exports one shared interface and two reference implementations:
+The package exports one shared interface and three reference implementations:
 
 | Export | Import path | Backing store |
 | --- | --- | --- |
 | `PersistenceAdapter` | `@zorv/adapters` | Interface only |
 | `SqlitePersistenceAdapter` | `@zorv/adapters/sqlite` | A SQLite database you open |
 | `RedisPersistenceAdapter` | `@zorv/adapters/redis` | A Redis client you connect |
+| `PostgresPersistenceAdapter` | `@zorv/adapters/postgres` | A connected PostgreSQL client |
 
-Both adapters also export from `@zorv/adapters`. The subpath imports are useful when you only want one implementation in your bundle.
+All three adapters also export from `@zorv/adapters`. The subpath imports are useful when you only want one implementation in your bundle.
 
 ## Installation
 
-Install the adapter package together with the client library for the store you plan to use. Both client libraries are optional peer dependencies, so you only need one of them.
+Install the adapter package together with the client library for the store you plan to use. Use a scratch database for these examples. Run each snippet as a separate ES module.
 
 For SQLite:
 
@@ -107,14 +108,43 @@ await client.quit();
 * Any client with compatible `getBuffer`, `set`, `incr`, `rpush`, `lrange`, `del` and optional `multi` methods satisfies the adapter, so a test double can stand in for a real server.
 * `listRooms` also needs the client's `scan` method. It walks the keyspace in batches with `SCAN` instead of blocking the server with `KEYS`. It does not support Redis Cluster or the `ioredis` `keyPrefix` option, so use the adapter's own prefix argument instead.
 
+## PostgreSQL
+
+Install `npm install @zorv/adapters pg` and set `DATABASE_URL` to a disposable
+PostgreSQL database. The client needs permission to create the adapter tables
+and index. Use a dedicated client so snapshot transactions stay on one connection.
+
+```js
+import { randomUUID } from 'node:crypto';
+import pg from 'pg';
+import { PostgresPersistenceAdapter } from '@zorv/adapters/postgres';
+
+const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+await client.connect();
+try {
+  const adapter = new PostgresPersistenceAdapter(client);
+  const roomId = randomUUID();
+  await adapter.init();
+  await adapter.saveSnapshot(roomId, new Uint8Array([1, 2]));
+  await adapter.appendDelta(roomId, new Uint8Array([3]));
+  console.log(await adapter.loadSnapshot(roomId)); // bytes 1, 2
+  console.log(await adapter.getDeltasSince(roomId)); // one delta containing 3
+  await adapter.deleteRoom(roomId);
+} finally {
+  await client.end();
+}
+```
+
 ## Choosing an adapter
+
+* Pick PostgreSQL to keep snapshots and deltas in your existing relational database.
 
 * Pick SQLite for a single server process or a small deployment where a local database file is enough. It needs no extra service to run.
 * Pick Redis when several server processes need to share the same room state, or when you already operate Redis for other parts of your stack.
 
 ## Adapter interface
 
-Both implementations satisfy the same `PersistenceAdapter` interface, so application code can depend on the interface and swap the backing store without other changes.
+All three implementations satisfy the same `PersistenceAdapter` interface, so application code can depend on the interface and swap the backing store without other changes.
 
 ```ts
 interface PersistenceAdapter {
@@ -127,11 +157,11 @@ interface PersistenceAdapter {
 }
 ```
 
-Notes that apply to both adapters:
+Notes that apply to all three adapters:
 
-* Sequence numbers are per room and increase with every appended delta.
+* Sequence numbers increase but may have gaps. PostgreSQL shares a sequence across rooms.
 * `getDeltasSince` returns deltas with a sequence number greater than the one you pass, in the order they were appended.
 * `saveSnapshot` clears the stored deltas for the room, because the snapshot supersedes them.
 * `deleteRoom` removes the snapshot and all deltas for the room. Deleting a room that does not exist does nothing. In Redis, a room that is created again under the same id starts its sequence numbers from 1, so clients should drop any sequence number they saved before the delete.
 * `listRooms` returns each room that has a snapshot or deltas once, in no particular order.
-* Neither adapter opens or closes your database or client. Create the handle, pass it in, and close it during your own shutdown.
+* No adapter opens or closes your database or client. Create the handle, pass it in, and close it during your own shutdown.

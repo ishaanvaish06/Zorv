@@ -4,7 +4,7 @@ import asyncio
 import ctypes
 import os
 import weakref
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import TracebackType
@@ -12,8 +12,10 @@ from typing import NamedTuple, Optional, TypedDict
 
 __all__ = [
     "AsyncZorvDoc",
+    "AsyncZorvSession",
     "MarkEntry",
     "MarkSet",
+    "SessionStats",
     "SyncResult",
     "ZorvDoc",
     "ZorvLib",
@@ -21,6 +23,7 @@ __all__ = [
     "ZorvMap",
     "async_sync_docs",
     "open_async_doc",
+    "open_async_session",
     "open_doc",
     "sync_docs",
 ]
@@ -38,6 +41,15 @@ class SyncResult(NamedTuple):
 
     received_ops: int
     sent_ops: int
+
+
+class SessionStats(NamedTuple):
+    """Point-in-time counters for an `AsyncZorvSession`."""
+
+    applied_deltas: int
+    applied_ops: int
+    pending_deltas: int
+    text_length: int
 
 
 def _default_lib_path() -> Path:
@@ -859,3 +871,228 @@ class MarkSet:
 
     def __del__(self) -> None:
         self.close()
+
+
+class AsyncZorvSession:
+    """High-level `asyncio` collaborative session managing a document and metadata map.
+
+    Supports `async with` lifecycle management, non-blocking FFI delta application
+    (direct, batched, and queued with `enqueue_delta` / `flush`), and leak-safe
+    cleanup of all underlying native handles on exit.
+    """
+
+    def __init__(
+        self,
+        client_id: int = 1,
+        *,
+        room_id: str = "default",
+        initial_text: Optional[str] = None,
+    ) -> None:
+        if not room_id or not room_id.strip():
+            raise ValueError("room_id must be a non-empty string")
+        self._client_id = client_id
+        self._room_id = room_id
+        self._initial_text = initial_text
+        self._doc = AsyncZorvDoc(client_id=client_id)
+        try:
+            self._meta = ZorvMap(client_id=client_id)
+        except Exception:
+            self._doc._doc.close()
+            raise
+        self._meta_lock = asyncio.Lock()
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._applied_deltas = 0
+        self._applied_ops = 0
+        self._closed = False
+        self._initialized = False
+
+    @property
+    def client_id(self) -> int:
+        return self._client_id
+
+    @property
+    def room_id(self) -> str:
+        return self._room_id
+
+    @property
+    def closed(self) -> bool:
+        return self._closed or self._doc.closed or self._meta.closed
+
+    @property
+    def doc(self) -> AsyncZorvDoc:
+        self._require_open()
+        return self._doc
+
+    def _require_open(self) -> None:
+        if self.closed:
+            raise RuntimeError("AsyncZorvSession is closed")
+
+    async def _ensure_initialized(self) -> None:
+        if not self._initialized:
+            self._initialized = True
+            if self._initial_text:
+                await self._doc.insert(0, self._initial_text)
+
+    async def insert(self, index: int, text: str) -> bytes:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.insert(index, text)
+
+    async def delete(self, index: int, length: int) -> bytes:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.delete(index, length)
+
+    async def get_text(self) -> str:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.get_text()
+
+    async def get_state_vector(self) -> bytes:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.get_state_vector()
+
+    async def encode_delta(self, remote_sv: bytes = b"") -> bytes:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.encode_delta(remote_sv)
+
+    async def apply_delta(self, delta: bytes) -> int:
+        self._require_open()
+        await self._ensure_initialized()
+        applied = await self._doc.apply_delta(delta)
+        self._applied_deltas += 1
+        self._applied_ops += applied
+        return applied
+
+    async def apply_deltas(self, deltas: Iterable[bytes]) -> int:
+        """Apply an iterable of binary deltas non-blockingly and return total ops applied."""
+        self._require_open()
+        await self._ensure_initialized()
+        total = 0
+        for delta in deltas:
+            total += await self.apply_delta(delta)
+            await asyncio.sleep(0)
+        return total
+
+    async def enqueue_delta(self, delta: bytes) -> None:
+        """Queue an inbound delta for deferred non-blocking application via `flush()`."""
+        self._require_open()
+        await self._queue.put(delta)
+
+    async def flush(self) -> int:
+        """Drain and apply all queued deltas non-blockingly, returning total ops applied."""
+        self._require_open()
+        await self._ensure_initialized()
+        total = 0
+        while not self._queue.empty():
+            delta = self._queue.get_nowait()
+            try:
+                total += await self.apply_delta(delta)
+            finally:
+                self._queue.task_done()
+            await asyncio.sleep(0)
+        return total
+
+    async def sync_with(self, other: AsyncZorvSession) -> SyncResult:
+        """Flush pending deltas on both sessions and perform bidirectional state-vector sync."""
+        self._require_open()
+        other._require_open()
+        await asyncio.gather(self.flush(), other.flush())
+        result = await self._doc.sync_with(other._doc)
+        if result.received_ops > 0:
+            self._applied_deltas += 1
+            self._applied_ops += result.received_ops
+        if result.sent_ops > 0:
+            other._applied_deltas += 1
+            other._applied_ops += result.sent_ops
+        return result
+
+    async def undo(self) -> bytes:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.undo()
+
+    async def redo(self) -> bytes:
+        self._require_open()
+        await self._ensure_initialized()
+        return await self._doc.redo()
+
+    async def set_meta(self, key: str, value: str) -> None:
+        self._require_open()
+        async with self._meta_lock:
+            await asyncio.to_thread(self._meta.set, key, value)
+
+    async def get_meta(self, key: str) -> Optional[str]:
+        self._require_open()
+        async with self._meta_lock:
+            return await asyncio.to_thread(self._meta.get, key)
+
+    async def delete_meta(self, key: str) -> None:
+        self._require_open()
+        async with self._meta_lock:
+            await asyncio.to_thread(self._meta.delete, key)
+
+    async def encode_meta_delta(self) -> bytes:
+        self._require_open()
+        async with self._meta_lock:
+            return await asyncio.to_thread(self._meta.encode_delta)
+
+    async def apply_meta_delta(self, delta: bytes) -> bool:
+        self._require_open()
+        async with self._meta_lock:
+            return await asyncio.to_thread(self._meta.apply_delta, delta)
+
+    async def stats(self) -> SessionStats:
+        self._require_open()
+        text = await self.get_text()
+        return SessionStats(
+            applied_deltas=self._applied_deltas,
+            applied_ops=self._applied_ops,
+            pending_deltas=self._queue.qsize(),
+            text_length=len(text),
+        )
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._doc.close()
+        finally:
+            async with self._meta_lock:
+                await asyncio.to_thread(self._meta.close)
+
+    def __repr__(self) -> str:
+        state = "closed" if self.closed else "open"
+        return f"AsyncZorvSession(client_id={self._client_id}, room_id={self._room_id!r}, state={state})"
+
+    async def __aenter__(self) -> AsyncZorvSession:
+        self._require_open()
+        await self._ensure_initialized()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        if exc_type is None and not self._closed:
+            await self.flush()
+        await self.close()
+
+
+@asynccontextmanager
+async def open_async_session(
+    client_id: int = 1,
+    *,
+    room_id: str = "default",
+    initial_text: Optional[str] = None,
+) -> AsyncIterator[AsyncZorvSession]:
+    """Async context manager that opens an `AsyncZorvSession` and closes all handles on exit."""
+    session = AsyncZorvSession(client_id=client_id, room_id=room_id, initial_text=initial_text)
+    async with session:
+        yield session
+

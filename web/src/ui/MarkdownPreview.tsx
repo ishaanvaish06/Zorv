@@ -1,6 +1,6 @@
 import { memo, startTransition, useEffect, useRef, useState, type ReactNode } from 'react';
-import { createLatestWinsQueue, type LatestWinsQueue } from './latestWins';
-import { parseMarkdown, type Block, type InlineNode } from './markdown';
+import { createLatestWinsQueue, type LatestWinsQueue } from './latestWins.js';
+import { parseMarkdown, type Block, type InlineNode } from './markdown.js';
 
 function renderInline(nodes: InlineNode[]): ReactNode[] {
   return nodes.map((node, key) => {
@@ -9,6 +9,10 @@ function renderInline(nodes: InlineNode[]): ReactNode[] {
         return node.text;
       case 'code':
         return <code key={key}>{node.text}</code>;
+      case 'del':
+        return <del key={key}>{node.text}</del>;
+      case 'task':
+        return <input key={key} type="checkbox" checked={node.checked} disabled />;
       case 'strong':
         return <strong key={key}>{node.text}</strong>;
       case 'em':
@@ -55,7 +59,6 @@ function renderBlock(block: Block, key: number): ReactNode {
   }
 }
 
-
 // memo: typing re-renders the parent, but the blocks only change when the worker answers.
 const PreviewBlocks = memo(function PreviewBlocks({ blocks }: { blocks: Block[] }) {
   if (blocks.length === 0) {
@@ -65,7 +68,7 @@ const PreviewBlocks = memo(function PreviewBlocks({ blocks }: { blocks: Block[] 
 });
 
 export function MarkdownPreview({ text }: { text: string }) {
-  const [blocks, setBlocks] = useState<Block[] | null>(null);
+  const [blocks, setBlocks] = useState<Block[] | null>(() => typeof window === 'undefined' ? parseMarkdown(text) : null);
   const queueRef = useRef<LatestWinsQueue<string> | null>(null);
 
   useEffect(() => {
@@ -109,6 +112,7 @@ export function MarkdownPreview({ text }: { text: string }) {
   useEffect(() => {
     queueRef.current?.push(text);
   }, [text]);
+
   return (
     <div className="preview-pane">
       <div className="pane-header">
