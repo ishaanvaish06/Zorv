@@ -281,3 +281,49 @@ test('cli --read-only receives remote updates and writes to disk without broadca
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('cli --format json emits structured JSON startup payload and rejects invalid format', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-json-'));
+  const filePath = join(dir, 'notes.md');
+  writeFileSync(filePath, 'hello', 'utf8');
+
+  const child = spawn(process.execPath, [cliEntry, filePath, '--port', '0', '--read-only', '--format', 'json'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    const payload = await new Promise<Record<string, unknown>>((resolveJson, rejectJson) => {
+      let stdout = '';
+      const timer = setTimeout(() => rejectJson(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        const line = stdout.trim().split(/\r?\n/)[0];
+        if (line?.startsWith('{') && line.endsWith('}')) {
+          clearTimeout(timer);
+          resolveJson(JSON.parse(line) as Record<string, unknown>);
+        }
+      });
+    });
+
+    assert.equal(payload.status, 'listening');
+    assert.equal(payload.readOnly, true);
+    assert.equal(typeof payload.roomId, 'string');
+    assert.equal(typeof payload.port, 'number');
+    assert.ok(String(payload.wsUrl).startsWith('ws://localhost:'));
+    assert.ok(String(payload.shareUrl).includes('#key='));
+  } finally {
+    const exited = new Promise<void>((r) => child.once('exit', () => r()));
+    child.kill('SIGTERM');
+    await exited;
+  }
+
+  const badChild = spawn(process.execPath, [cliEntry, filePath, '--format', 'xml'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const badExit = await new Promise<number | null>((resolveExit) => {
+    badChild.once('exit', (code) => resolveExit(code));
+  });
+  assert.equal(badExit, 1);
+
+  rmSync(dir, { recursive: true, force: true });
+});
