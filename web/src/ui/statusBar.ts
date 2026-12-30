@@ -8,8 +8,11 @@ export function formatPosition(state: EditorState): string {
 }
 
 export function formatCounts(text: string): string {
-  // Skip Markdown symbols such as "#" and "-" that stand alone.
-  const words = text.split(/\s+/).filter((part) => /[\p{L}\p{N}]/u.test(part)).length;
+  // Skip standalone Markdown markers such as "#", "-", "1." and "[x]".
+  const words = text
+    .split(/\s+/)
+    .filter((part) => /[\p{L}\p{N}]/u.test(part))
+    .filter((part) => !/^\d+[.)]$/.test(part) && !/^\[[ xX]\]$/.test(part)).length;
   // Spreading counts an emoji such as "👋" once; text.length would count it twice.
   return `Words: ${words}, Characters: ${[...text].length}`;
 }
