@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_ICE_SERVERS,
   FRAME_DELTA,
   FRAME_STATE_VECTOR,
   P2PTransport,
+  buildIceServersFromEnv,
+  parseIceServersJson,
 } from '../.test-dist/net/transport.js';
 import {
   decryptFramePayload,
@@ -308,3 +311,66 @@ test('offline tears down the peer connection, ignores signals, and going online 
   ]);
   transport.disconnect();
 });
+
+test('buildIceServersFromEnv supports VITE_ICE_SERVERS JSON, legacy STUN/TURN vars, and safe fallbacks', () => {
+  // Empty env falls back to default STUN server
+  assert.deepEqual(buildIceServersFromEnv({}), DEFAULT_ICE_SERVERS);
+
+  // Valid VITE_ICE_SERVERS JSON array (takes precedence over legacy vars)
+  const configured = buildIceServersFromEnv({
+    VITE_ICE_SERVERS: JSON.stringify([
+      { urls: 'stun:stun.example.com:3478' },
+      {
+        urls: ['turn:turn.example.com:3478', 'turns:turn.example.com:5349'],
+        username: 'alice',
+        credential: 'turn-secret',
+      },
+    ]),
+    VITE_STUN_URLS: 'stun:ignored.example.com:3478',
+  });
+  assert.deepEqual(configured, [
+    { urls: 'stun:stun.example.com:3478' },
+    {
+      urls: ['turn:turn.example.com:3478', 'turns:turn.example.com:5349'],
+      username: 'alice',
+      credential: 'turn-secret',
+    },
+  ]);
+
+  // Invalid schemes inside VITE_ICE_SERVERS are filtered out; malformed JSON falls back safely
+  assert.deepEqual(
+    parseIceServersJson(
+      JSON.stringify([
+        { urls: 'http://not-ice.example.com' },
+        { urls: ['javascript:alert(1)', 'stuns:secure.example.com:5349'] },
+      ]),
+    ),
+    [{ urls: ['stuns:secure.example.com:5349'] }],
+  );
+  assert.equal(parseIceServersJson('{not-valid-json'), null);
+
+  assert.deepEqual(
+    buildIceServersFromEnv({
+      VITE_ICE_SERVERS: '{bad-json',
+      VITE_STUN_URLS: 'stun:s1.example.com:3478, http://bad.example.com, stun:s2.example.com:3478',
+      VITE_TURN_URL: 'turn:relay.example.com:3478',
+      VITE_TURN_USER: 'zorv',
+      VITE_TURN_PASS: 'pw',
+    }),
+    [
+      { urls: ['stun:s1.example.com:3478', 'stun:s2.example.com:3478'] },
+      { urls: 'turn:relay.example.com:3478', username: 'zorv', credential: 'pw' },
+    ],
+  );
+
+  // Completely invalid VITE_ICE_SERVERS + invalid VITE_STUN_URLS still falls back to default STUN
+  assert.deepEqual(
+    buildIceServersFromEnv({
+      VITE_ICE_SERVERS: JSON.stringify([{ urls: 'https://invalid.example.com' }]),
+      VITE_STUN_URLS: 'https://also-invalid.example.com',
+      VITE_TURN_URL: 'ftp://invalid.example.com',
+    }),
+    DEFAULT_ICE_SERVERS,
+  );
+});
+

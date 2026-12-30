@@ -79,8 +79,83 @@ function readViteEnv(): Record<string, string | undefined> {
   return meta.env ?? {};
 }
 
-export function buildIceServersFromEnv(): RTCIceServer[] {
-  const env = readViteEnv();
+export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+
+const ICE_URL_SCHEME_RE = /^(?:stuns?|turns?):/i;
+
+function isValidIceUrl(value: unknown): value is string {
+  return typeof value === 'string' && ICE_URL_SCHEME_RE.test(value.trim());
+}
+
+function normalizeIceServerEntry(entry: unknown): RTCIceServer | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return null;
+  }
+  const record = entry as Record<string, unknown>;
+  let normalizedUrls: string | string[];
+  if (typeof record.urls === 'string') {
+    const trimmed = record.urls.trim();
+    if (!isValidIceUrl(trimmed)) {
+      return null;
+    }
+    normalizedUrls = trimmed;
+  } else if (Array.isArray(record.urls)) {
+    const cleaned = record.urls
+      .filter((u): u is string => isValidIceUrl(u))
+      .map((u) => u.trim());
+    if (cleaned.length === 0) {
+      return null;
+    }
+    normalizedUrls = cleaned;
+  } else {
+    return null;
+  }
+
+  const server: RTCIceServer = { urls: normalizedUrls };
+  if (typeof record.username === 'string' && record.username.length > 0) {
+    server.username = record.username;
+  }
+  if (typeof record.credential === 'string' && record.credential.length > 0) {
+    server.credential = record.credential;
+  }
+  return server;
+}
+
+export function parseIceServersJson(raw: string): RTCIceServer[] | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  const candidates = Array.isArray(parsed) ? parsed : [parsed];
+  const valid: RTCIceServer[] = [];
+  for (const candidate of candidates) {
+    const normalized = normalizeIceServerEntry(candidate);
+    if (normalized) {
+      valid.push(normalized);
+    }
+  }
+  return valid.length > 0 ? valid : null;
+}
+
+export function buildIceServersFromEnv(
+  env: Record<string, string | undefined> = readViteEnv(),
+): RTCIceServer[] {
+  const iceJsonRaw = env.VITE_ICE_SERVERS;
+  if (iceJsonRaw && iceJsonRaw.trim().length > 0) {
+    const parsed = parseIceServersJson(iceJsonRaw);
+    if (parsed) {
+      return parsed;
+    }
+  }
+
   const servers: RTCIceServer[] = [];
 
   const stunRaw = env.VITE_STUN_URLS;
@@ -88,16 +163,17 @@ export function buildIceServersFromEnv(): RTCIceServer[] {
     const urls = stunRaw
       .split(',')
       .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+      .filter((s) => isValidIceUrl(s));
     if (urls.length > 0) {
       servers.push({ urls });
     }
-  } else {
-    servers.push({ urls: 'stun:stun.l.google.com:19302' });
+  }
+  if (servers.length === 0) {
+    servers.push(...DEFAULT_ICE_SERVERS.map((s) => ({ ...s })));
   }
 
   const turnUrl = env.VITE_TURN_URL?.trim();
-  if (turnUrl) {
+  if (turnUrl && isValidIceUrl(turnUrl)) {
     const turnServer: RTCIceServer = { urls: turnUrl };
     if (env.VITE_TURN_USER) {
       turnServer.username = env.VITE_TURN_USER;

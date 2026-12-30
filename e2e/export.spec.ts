@@ -15,7 +15,7 @@ test('exports the document as .md and .txt, named after the room', async ({ page
     const menu = (await page.locator('#export-menu').boundingBox())!;
     expect(menu.x).toBeCloseTo(button.x, 0);
     expect(menu.y).toBeGreaterThanOrEqual(button.y + button.height);
-    await page.getByRole('button', { name: `(.${extension})` }).click();
+    await page.getByRole('menuitem', { name: `(.${extension})` }).click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe(`team_notes.${extension}`);
     expect(await readFile(await download.path(), 'utf8')).toBe('# Café 👋\n\n- **bold**\n');

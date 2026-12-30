@@ -118,6 +118,25 @@ def test_sync_lifecycle_and_zero_leaks() -> None:
         assert d.closed and not d._finalizer.alive
 
 
+def test_inspect_state_vector() -> None:
+    with open_doc(300) as a, open_doc(42) as b:
+        assert a.inspect_state_vector() == {}
+        # Both client ID 300 and the zero-based clock 129 span multiple bytes.
+        a.insert(0, "x" * 130)
+        assert a.inspect_state_vector() == {300: 129}
+        b.insert(0, "y")
+        a.sync_with(b)
+
+        encoded = a.get_state_vector()
+        clocks = a.inspect_state_vector()
+        assert clocks == b.inspect_state_vector() == {300: 129, 42: 0}
+        clocks.clear()
+        assert a.get_state_vector() == encoded
+        assert a.inspect_state_vector() == {300: 129, 42: 0}
+
+    _assert_raises(RuntimeError, a.inspect_state_vector)
+
+
 def test_state_vector_sync_helpers() -> None:
     with open_doc(1) as a, open_doc(2) as b, open_doc(3) as c:
         a.insert(0, "hello")
@@ -164,6 +183,7 @@ async def test_async_and_context_managers() -> None:
         d = await a1.insert(0, "async")
         await a2.apply_delta(d)
         assert await a1.get_text() == await a2.get_text() == "async"
+        assert await a1.inspect_state_vector() == await a2.inspect_state_vector() == {20: 4}
 
         # Concurrent async edits on the same doc are serialized safely by asyncio.Lock
         await asyncio.gather(
@@ -178,6 +198,7 @@ async def test_async_and_context_managers() -> None:
     assert a1.closed and a2.closed
     assert a1._doc._handle == 0 and a2._doc._handle == 0
     await _assert_raises_async(RuntimeError, a1.get_text())
+    await _assert_raises_async(RuntimeError, a1.inspect_state_vector())
 
     # Async multi-peer sync + open_async_doc exception cleanup
     async with open_async_doc(30) as p1, open_async_doc(31) as p2, open_async_doc(32) as p3:
@@ -203,6 +224,63 @@ async def test_async_and_context_managers() -> None:
     except RuntimeError:
         pass
     assert leaked_async is not None and leaked_async.closed
+
+    # AsyncZorvSession: async with lifecycle, queued non-blocking delta application, metadata, sync
+    from zorv import AsyncZorvSession, SessionStats, open_async_session
+
+    async with (
+        AsyncZorvSession(client_id=40, room_id="room-alpha", initial_text="hello") as s1,
+        open_async_session(client_id=41, room_id="room-alpha") as s2,
+    ):
+        assert s1.room_id == "room-alpha"
+        assert await s1.get_text() == "hello"
+        base_delta = await s1.encode_delta()
+        d_edit = await s1.insert(5, " session")
+
+        await s2.enqueue_delta(base_delta)
+        await s2.enqueue_delta(d_edit)
+        pending_stats = await s2.stats()
+        assert isinstance(pending_stats, SessionStats)
+        assert pending_stats.pending_deltas == 2
+
+        applied = await s2.flush()
+        assert applied > 0
+        assert await s2.get_text() == "hello session"
+        after_stats = await s2.stats()
+        assert after_stats.pending_deltas == 0
+        assert after_stats.applied_deltas == 2
+        assert after_stats.text_length == len("hello session")
+
+        # Batch apply_deltas + bidirectional sync_with
+        d_more = await s2.insert(0, "[s2] ")
+        assert await s1.apply_deltas([d_more]) > 0
+        await s1.insert(0, "[s1] ")
+        sync_res = await s1.sync_with(s2)
+        assert sync_res.sent_ops > 0
+        assert await s1.get_text() == await s2.get_text()
+
+        # Session metadata CRDT sync
+        await s1.set_meta("cursor", "12")
+        assert await s1.get_meta("cursor") == "12"
+        assert await s2.apply_meta_delta(await s1.encode_meta_delta())
+        assert await s2.get_meta("cursor") == "12"
+        await s1.delete_meta("cursor")
+        assert await s1.get_meta("cursor") is None
+
+    assert s1.closed and s2.closed
+    await _assert_raises_async(RuntimeError, s1.get_text())
+    await _assert_raises_async(RuntimeError, s2.flush())
+
+    # Exception inside AsyncZorvSession still cleans up both doc and meta handles
+    leaked_session: AsyncZorvSession | None = None
+    try:
+        async with open_async_session(client_id=42, room_id="room-err") as err_s:
+            leaked_session = err_s
+            await err_s.insert(0, "boom")
+            raise ValueError("session fail")
+    except ValueError:
+        pass
+    assert leaked_session is not None and leaked_session.closed
 
 
 def main() -> None:
@@ -252,6 +330,7 @@ def main() -> None:
     p2.close()
 
     test_sync_lifecycle_and_zero_leaks()
+    test_inspect_state_vector()
     test_state_vector_sync_helpers()
     asyncio.run(test_async_and_context_managers())
     print("Python zorv-py convergence and lifecycle tests PASSED")

@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace crdt::codec {
+namespace crdt::codec { void write_format_header(std::vector<uint8_t>& out, uint8_t kind, uint8_t version, uint8_t min_reader_version, uint16_t flags) { out.push_back(static_cast<uint8_t>('Z')); out.push_back(kind); out.push_back(version); out.push_back(min_reader_version); out.push_back(static_cast<uint8_t>(flags & 0xFFU)); out.push_back(static_cast<uint8_t>((flags >> 8U) & 0xFFU)); out.push_back(static_cast<uint8_t>(kFormatHeaderSize & 0xFFU)); out.push_back(static_cast<uint8_t>((kFormatHeaderSize >> 8U) & 0xFFU)); } bool parse_format_header(std::span<const uint8_t> data, uint8_t kind, uint8_t supported_version, FormatHeader& header, std::size_t& payload_offset) { if (data.size() < kFormatHeaderSize || data[0] != static_cast<uint8_t>('Z') || data[1] != kind) return false; header.version = data[2]; header.min_reader_version = data[3]; header.flags = static_cast<uint16_t>(data[4] | (static_cast<uint16_t>(data[5]) << 8U)); header.header_len = static_cast<uint16_t>(data[6] | (static_cast<uint16_t>(data[7]) << 8U)); if (header.version == 0 || header.min_reader_version == 0 || header.min_reader_version > supported_version || header.header_len < kFormatHeaderSize || header.header_len > data.size()) return false; payload_offset = header.header_len; return true; }
 
 namespace {
 
@@ -656,7 +656,7 @@ std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_
     }
 
     std::vector<uint8_t> out;
-    out.reserve(saturating_add(16, saturating_add(inserts.size() * 8, deletes.size() * 4)));
+    out.reserve(saturating_add(16, saturating_add(inserts.size() * 8, deletes.size() * 4))); write_format_header(out, static_cast<uint8_t>('D'), kDeltaVersion, kDeltaMinReaderVersion);
     out.push_back(kCodecVersion);
     out.push_back(static_cast<uint8_t>(ContainerTag::DocDelta));
 
@@ -743,7 +743,7 @@ std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_
     return out;
 }
 
-bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) {
+bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) { if (data.size() >= 2 && data[0] == static_cast<uint8_t>('Z') && data[1] == static_cast<uint8_t>('D')) { FormatHeader header; std::size_t payload_offset = 0; if (!parse_format_header(data, static_cast<uint8_t>('D'), kDeltaVersion, header, payload_offset)) return false; data = data.subspan(payload_offset); }
     if (data.size() >= 2 &&
         data[0] == kCodecVersion &&
         data[1] == static_cast<uint8_t>(ContainerTag::DocDelta)) {
@@ -752,8 +752,7 @@ bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrat
     return apply_legacy_delta(doc, data, integrated_count);
 }
 
-std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
-    auto entries = map.all_entries();
+std::vector<uint8_t> encode_map_entries(const std::vector<MapEntry>& entries) {
     size_t capacity = saturating_add(2, varint_size_u64(static_cast<uint64_t>(entries.size())));
     for (const auto& e : entries) {
         capacity = saturating_add(capacity, string_size(e.key));
@@ -781,7 +780,15 @@ std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
     return out;
 }
 
-bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data) {
+std::vector<uint8_t> encode_map_delta(const ZorvMap& map) {
+    return encode_map_entries(map.all_entries());
+}
+
+std::vector<uint8_t> encode_map_delta_since(const ZorvMap& map, const MapStateVector& remote_sv) {
+    return encode_map_entries(map.diff_entries(remote_sv));
+}
+
+bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data, uint32_t* applied_count) {
     if (!read_container_header(data, ContainerTag::MapDelta)) {
         return false;
     }
@@ -810,10 +817,55 @@ bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data) {
     if (!data.empty()) {
         return false;
     }
+    uint32_t applied = 0;
     for (const auto& e : parsed) {
-        map.integrate(e);
+        if (map.integrate(e)) {
+            ++applied;
+        }
+    }
+    if (applied_count != nullptr) {
+        *applied_count = applied;
     }
     return true;
+}
+
+std::vector<uint8_t> encode_map_state_vector(const MapStateVector& sv) {
+    size_t capacity = varint_size_u64(static_cast<uint64_t>(sv.size()));
+    for (const auto& [cid, ts] : sv) {
+        capacity = saturating_add(capacity, varint_size_u64(cid));
+        capacity = saturating_add(capacity, varint_size_u64(ts));
+    }
+    std::vector<uint8_t> out;
+    out.reserve(capacity);
+    write_varint_u64(out, static_cast<uint64_t>(sv.size()));
+    for (const auto& [cid, ts] : sv) {
+        write_varint_u64(out, cid);
+        write_varint_u64(out, ts);
+    }
+    return out;
+}
+
+std::optional<MapStateVector> decode_map_state_vector(std::span<const uint8_t> data) {
+    uint64_t count = 0;
+    if (!read_varint_u64(data, count) || !batch_count_fits(count, data, 2)) {
+        return std::nullopt;
+    }
+    MapStateVector sv;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t cid = 0;
+        uint64_t ts = 0;
+        if (!read_varint_u64(data, cid) || !read_varint_u64(data, ts)) {
+            return std::nullopt;
+        }
+        auto& cur = sv[cid];
+        if (ts > cur) {
+            cur = ts;
+        }
+    }
+    if (!data.empty()) {
+        return std::nullopt;
+    }
+    return sv;
 }
 
 std::vector<uint8_t> encode_list_delta(const ZorvList& list) {

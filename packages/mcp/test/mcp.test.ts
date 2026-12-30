@@ -132,6 +132,47 @@ async function runMcpSession(
   return responses;
 }
 
+test('tools/list exposes the list and close buffer input schemas', async () => {
+  const [response] = await runMcpSession([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
+  const { tools } = response.result as {
+    tools: Array<{
+      name: string;
+      inputSchema: { type: string; properties: Record<string, { type: string }>; required?: string[] };
+    }>;
+  };
+  const list = tools.find((tool) => tool.name === 'zorv_list_buffers');
+  const close = tools.find((tool) => tool.name === 'zorv_close_buffer');
+  assert.ok(list, 'missing zorv_list_buffers');
+  assert.ok(close, 'missing zorv_close_buffer');
+  assert.equal(list.inputSchema.type, 'object');
+  assert.deepEqual(list.inputSchema.properties, {});
+  assert.deepEqual(list.inputSchema.required ?? [], []);
+  assert.equal(close.inputSchema.type, 'object');
+  assert.equal(close.inputSchema.properties.roomId.type, 'string');
+  assert.deepEqual(close.inputSchema.required, ['roomId']);
+});
+
+test('zorv_list_buffers tracks open rooms and zorv_close_buffer clears only the selected room', async () => {
+  const responses = await runMcpSession([
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'zorv_list_buffers' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'zorv_open_buffer', arguments: { roomId: 'a', initialText: 'old' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'zorv_open_buffer', arguments: { roomId: 'b' } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'zorv_list_buffers', arguments: {} } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'zorv_close_buffer', arguments: { roomId: 'a' } } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'zorv_list_buffers' } },
+    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'zorv_close_buffer', arguments: { roomId: 'a' } } },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'zorv_open_buffer', arguments: { roomId: 'a' } } },
+  ]);
+  const results = responses.map((response) => response.result as { content: Array<{ text: string }>; isError?: boolean });
+  assert.deepEqual(JSON.parse(results[0].content[0].text), []);
+  assert.deepEqual(JSON.parse(results[3].content[0].text), ['a', 'b']);
+  assert.equal(results[4].content[0].text, 'closed:a');
+  assert.deepEqual(JSON.parse(results[5].content[0].text), ['b']);
+  assert.equal(results[6].isError, true);
+  assert.match(results[6].content[0].text, /Buffer not open/);
+  assert.equal(results[7].content[0].text, '');
+});
+
 test('multi-agent presence, section leases, conflict enforcement, and release work via ZorvMap', async () => {
   const responses = await runMcpSession([
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
@@ -377,3 +418,261 @@ test('expired leases are pruned automatically and non-owners cannot release anot
   child.stdin.end();
   await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
 });
+
+test('zorv_diff computes structured line and char diffs for snapshots and state-vector baselines', async () => {
+  const responses = await runMcpSession([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    // Mode 1: explicit snapshot pair
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'zorv_diff',
+        arguments: {
+          fromText: 'alpha\nbeta\ngamma',
+          toText: 'alpha\nBETA\ngamma\ndelta',
+          granularity: 'both',
+        },
+      },
+    },
+    // Mode 1: unchanged snapshots
+    {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'zorv_diff',
+        arguments: { fromText: 'same', toText: 'same', granularity: 'char' },
+      },
+    },
+    // Open a room, inspect to capture baseline state vector, then patch
+    {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'zorv_open_buffer', arguments: { roomId: 'diff-room', initialText: 'line1\nline2' } },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'zorv_inspect_document', arguments: { roomId: 'diff-room' } },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'zorv_apply_patch', arguments: { roomId: 'diff-room', index: 11, deleteLen: 0, insertText: '\nline3' } },
+    },
+    // Mode 2: baselineText vs room
+    {
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: {
+        name: 'zorv_diff',
+        arguments: { roomId: 'diff-room', baselineText: 'line1\nline2', granularity: 'line' },
+      },
+    },
+    // Invalid mode combination -> isError
+    {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'zorv_diff',
+        arguments: { roomId: 'diff-room', fromText: 'a', toText: 'b', baselineText: 'a' },
+      },
+    },
+    // Invalid hex state vector -> isError
+    {
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        name: 'zorv_diff',
+        arguments: { roomId: 'diff-room', baselineStateVectorHex: 'zz-not-hex' },
+      },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'zorv_close_buffer', arguments: { roomId: 'diff-room' } },
+    },
+  ]);
+
+  assert.equal(responses.length, 11);
+
+  const toolNames = ((responses[1].result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+  assert.ok(toolNames.includes('zorv_diff'), 'tools/list must include zorv_diff');
+
+  const pairDiff = JSON.parse((responses[2].result as { content: Array<{ text: string }> }).content[0].text) as {
+    mode: string;
+    changed: boolean;
+    lineDiff: {
+      ops: Array<{ op: string; text: string }>;
+      summary: { insertedLines: number; deletedLines: number; unchangedLines: number };
+    };
+    charDiff: {
+      ops: Array<{ op: string; text: string }>;
+      summary: { insertedChars: number; deletedChars: number; unchangedChars: number };
+    };
+    unified: string;
+  };
+  assert.equal(pairDiff.mode, 'snapshots');
+  assert.equal(pairDiff.changed, true);
+  assert.equal(pairDiff.lineDiff.summary.deletedLines, 1);
+  assert.equal(pairDiff.lineDiff.summary.insertedLines, 2);
+  assert.equal(pairDiff.lineDiff.summary.unchangedLines, 2);
+  assert.ok(pairDiff.unified.includes('-beta'));
+  assert.ok(pairDiff.unified.includes('+BETA'));
+  assert.ok(pairDiff.unified.includes('+delta'));
+  assert.ok(pairDiff.charDiff.summary.insertedChars > 0);
+
+  const unchangedDiff = JSON.parse((responses[3].result as { content: Array<{ text: string }> }).content[0].text) as {
+    changed: boolean;
+    lineDiff?: unknown;
+    charDiff: { summary: { insertedChars: number; deletedChars: number; unchangedChars: number } };
+  };
+  assert.equal(unchangedDiff.changed, false);
+  assert.equal(unchangedDiff.lineDiff, undefined);
+  assert.equal(unchangedDiff.charDiff.summary.insertedChars, 0);
+  assert.equal(unchangedDiff.charDiff.summary.deletedChars, 0);
+  assert.equal(unchangedDiff.charDiff.summary.unchangedChars, 4);
+
+  const roomBaselineDiff = JSON.parse((responses[7].result as { content: Array<{ text: string }> }).content[0].text) as {
+    mode: string;
+    roomId: string;
+    changed: boolean;
+    deltaBytes: number;
+    lineDiff: { summary: { insertedLines: number; deletedLines: number; unchangedLines: number } };
+    charDiff?: unknown;
+  };
+  assert.equal(roomBaselineDiff.mode, 'room_baseline_text');
+  assert.equal(roomBaselineDiff.roomId, 'diff-room');
+  assert.equal(roomBaselineDiff.changed, true);
+  assert.ok(roomBaselineDiff.deltaBytes > 0);
+  assert.equal(roomBaselineDiff.lineDiff.summary.insertedLines, 1);
+  assert.equal(roomBaselineDiff.lineDiff.summary.deletedLines, 0);
+  assert.equal(roomBaselineDiff.charDiff, undefined);
+
+  assert.equal((responses[8].result as { isError?: boolean }).isError, true);
+  assert.equal((responses[9].result as { isError?: boolean }).isError, true);
+
+  // Interactive session to test baselineStateVectorHex & baselineStateVectorBase64 against live room state
+  const child = spawn(process.execPath, [mcpEntry], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+  let buf = '';
+  child.stdout.on('data', (chunk: Buffer) => {
+    buf += chunk.toString('utf8');
+    let nl = buf.indexOf('\n');
+    while (nl !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const cb = pending.get(msg.id as number);
+        if (cb) {
+          pending.delete(msg.id as number);
+          cb(msg);
+        }
+      }
+      nl = buf.indexOf('\n');
+    }
+  });
+  const sendReq = (msg: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    new Promise((resolve) => {
+      pending.set(msg.id as number, resolve);
+      child.stdin.write(`${JSON.stringify(msg)}\n`);
+    });
+
+  await sendReq({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  await sendReq({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'zorv_open_buffer', arguments: { roomId: 'sv-room', initialText: 'hello\nworld' } },
+  });
+  const inspectRes = await sendReq({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'zorv_inspect_document', arguments: { roomId: 'sv-room' } },
+  });
+  const inspectData = JSON.parse((inspectRes.result as { content: Array<{ text: string }> }).content[0].text) as {
+    stateVector: { hex: string; base64: string };
+  };
+
+  await sendReq({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'zorv_apply_patch', arguments: { roomId: 'sv-room', index: 6, deleteLen: 5, insertText: 'zorv!' } },
+  });
+
+  const svHexDiffRes = await sendReq({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: {
+      name: 'zorv_diff',
+      arguments: { roomId: 'sv-room', baselineStateVectorHex: inspectData.stateVector.hex },
+    },
+  });
+  const svHexDiff = JSON.parse((svHexDiffRes.result as { content: Array<{ text: string }> }).content[0].text) as {
+    mode: string;
+    changed: boolean;
+    deltaBytes: number;
+    unified: string;
+    charDiff: { summary: { insertedChars: number; deletedChars: number } };
+  };
+  assert.equal(svHexDiff.mode, 'room_state_vector');
+  assert.equal(svHexDiff.changed, true);
+  assert.ok(svHexDiff.deltaBytes > 0);
+  assert.ok(svHexDiff.unified.includes('-world'));
+  assert.ok(svHexDiff.unified.includes('+zorv!'));
+  assert.ok(svHexDiff.charDiff.summary.deletedChars > 0);
+  assert.ok(svHexDiff.charDiff.summary.insertedChars > 0);
+
+  // Base64 variant should produce the same diff
+  const svB64DiffRes = await sendReq({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'tools/call',
+    params: {
+      name: 'zorv_diff',
+      arguments: { roomId: 'sv-room', baselineStateVectorBase64: inspectData.stateVector.base64, granularity: 'line' },
+    },
+  });
+  const svB64Diff = JSON.parse((svB64DiffRes.result as { content: Array<{ text: string }> }).content[0].text) as {
+    changed: boolean;
+    unified: string;
+  };
+  assert.equal(svB64Diff.changed, true);
+  assert.equal(svB64Diff.unified, svHexDiff.unified);
+
+  // Unknown baseline state vector fails closed
+  const unknownSvRes = await sendReq({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'tools/call',
+    params: {
+      name: 'zorv_diff',
+      arguments: { roomId: 'sv-room', baselineStateVectorHex: 'deadbeef' },
+    },
+  });
+  assert.equal((unknownSvRes.result as { isError?: boolean }).isError, true);
+
+  await sendReq({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'tools/call',
+    params: { name: 'zorv_close_buffer', arguments: { roomId: 'sv-room' } },
+  });
+  child.stdin.end();
+  await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+});
+

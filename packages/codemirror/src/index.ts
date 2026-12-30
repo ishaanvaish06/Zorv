@@ -1,3 +1,4 @@
+import { selectionPublisher } from './selection.js';
 import { Annotation, StateEffect, StateField, type AnnotationType, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
 
@@ -28,6 +29,8 @@ export interface ZorvAwareness {
 }
 
 export interface ZorvCollabOptions {
+  /** Wait for this much idle time before publishing the latest selection. Defaults to immediate. */
+  awarenessDebounceMs?: number;
   remoteSyncAnnotation?: AnnotationType<boolean>;
 }
 
@@ -268,6 +271,18 @@ export function zorvCollab(
 ): Extension {
   const syncMarker = options?.remoteSyncAnnotation ?? remoteSyncAnnotation;
 
+  const delay = options?.awarenessDebounceMs ?? 0;
+  const publish = (anchor: number, head: number) => {
+    if (awareness?.setLocalSelection) {
+      awareness.setLocalSelection(anchor, head);
+    } else {
+      awareness?.setLocalCursor?.(head);
+    }
+  };
+  const delayed = delay > 0 && (awareness?.setLocalSelection || awareness?.setLocalCursor)
+    ? ViewPlugin.define(() => selectionPublisher(publish, delay))
+    : null;
+
   const updateListener = EditorView.updateListener.of((update) => {
     if (update.docChanged) {
       const edits: LocalTextChange[] = [];
@@ -289,16 +304,18 @@ export function zorvCollab(
     }
 
     if (update.selectionSet || update.docChanged) {
-      const selection = update.state.selection.main;
-      if (awareness?.setLocalSelection) {
-        awareness.setLocalSelection(selection.anchor, selection.head);
-      } else if (awareness?.setLocalCursor) {
-        awareness.setLocalCursor(selection.head);
+      const { anchor, head } = update.state.selection.main;
+      if (delayed) {
+        update.view.plugin(delayed)?.send(anchor, head);
+      } else {
+        publish(anchor, head);
       }
     }
   });
 
   const extensions: Extension[] = [remoteCursorsField, updateListener];
+
+  if (delayed) extensions.push(delayed);
 
   if (awareness?.subscribe) {
     const subscribe = awareness.subscribe;

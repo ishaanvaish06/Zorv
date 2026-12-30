@@ -14,7 +14,7 @@
 
 namespace crdt::codec {
 
-inline constexpr uint8_t kCodecVersion = 1;
+inline constexpr uint8_t kCodecVersion = 1; inline constexpr uint8_t kDeltaVersion = 1; inline constexpr uint8_t kDeltaMinReaderVersion = 1; inline constexpr uint8_t kSnapshotVersion = 2; inline constexpr uint8_t kSnapshotMinReaderVersion = 2; inline constexpr std::size_t kFormatHeaderSize = 8; struct FormatHeader { uint8_t version = 0; uint8_t min_reader_version = 0; uint16_t flags = 0; uint16_t header_len = 0; }; void write_format_header(std::vector<uint8_t>& out, uint8_t kind, uint8_t version, uint8_t min_reader_version, uint16_t flags = 0); bool parse_format_header(std::span<const uint8_t> data, uint8_t kind, uint8_t supported_version, FormatHeader& header, std::size_t& payload_offset);
 
 enum class ContainerTag : uint8_t {
     DocDelta = 0x01,
@@ -38,8 +38,12 @@ std::optional<Operation> decode_operation(std::span<const uint8_t> data);
 std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_sv);
 bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count = nullptr);
 
+std::vector<uint8_t> encode_map_entries(const std::vector<MapEntry>& entries);
 std::vector<uint8_t> encode_map_delta(const ZorvMap& map);
-bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data);
+std::vector<uint8_t> encode_map_delta_since(const ZorvMap& map, const MapStateVector& remote_sv);
+bool apply_map_delta(ZorvMap& map, std::span<const uint8_t> data, uint32_t* applied_count = nullptr);
+std::vector<uint8_t> encode_map_state_vector(const MapStateVector& sv);
+std::optional<MapStateVector> decode_map_state_vector(std::span<const uint8_t> data);
 
 std::vector<uint8_t> encode_list_delta(const ZorvList& list);
 bool apply_list_delta(ZorvList& list, std::span<const uint8_t> data);
