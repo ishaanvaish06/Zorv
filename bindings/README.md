@@ -55,6 +55,42 @@ Hello, Zorv!
 
 The context manager closes the native document when the `with` block ends. To load the library from a different location, set `ZORV_LIB_PATH` to its full path.
 
+### Loading the Python library on other platforms
+
+Python looks for `bindings/lib/libzorv.so` on every platform by default.
+Set `ZORV_LIB_PATH` to the full **file** path before starting Python to
+override it. An explicit `ZorvLib(lib_path=...)` takes precedence. This
+setting does not configure the Go linker.
+
+Run from the repository root. On Linux, after the build above:
+
+```sh
+export ZORV_LIB_PATH="$PWD/bindings/lib/libzorv.so"
+python3 bindings/python/test_convergence.py
+```
+
+On macOS, install the Xcode command line tools and build a dynamic library:
+
+```sh
+mkdir -p bindings/lib
+clang++ -std=c++20 -O2 -dynamiclib -Iengine/include engine/src/yata_doc.cpp engine/src/binary_codec.cpp engine/src/undo_manager.cpp engine/wasm_bridge.cpp -o bindings/lib/libzorv.dylib
+export ZORV_LIB_PATH="$PWD/bindings/lib/libzorv.dylib"
+python3 bindings/python/test_convergence.py
+```
+
+On Windows, use PowerShell with a C++20 MinGW-w64 compiler on PATH.
+Export the bridge functions and keep the compiler runtime DLLs available:
+
+```powershell
+New-Item -ItemType Directory -Force bindings/lib | Out-Null
+g++ -std=c++20 -O2 -shared "-Wl,--export-all-symbols" -Iengine/include engine/src/yata_doc.cpp engine/src/binary_codec.cpp engine/src/undo_manager.cpp engine/wasm_bridge.cpp -o bindings/lib/zorv.dll
+$env:ZORV_LIB_PATH = (Resolve-Path bindings/lib/zorv.dll).Path
+python bindings/python/test_convergence.py
+```
+
+If loading fails, check that Python and the library target the same CPU
+architecture and that all dependent libraries are installed.
+
 ## 3. Try the Go binding
 
 The Go module is in `bindings/go`. Create a small example file there:
