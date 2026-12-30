@@ -281,7 +281,7 @@ const authCases = [
 ];
 
 for (const authCase of authCases) {
-  test(`room authentication: ${authCase.name}`, { timeout: 10000 }, async () => {
+  test(`room authentication: ${authCase.name}`, { timeout: 10000 }, async (t) => {
     const port = 20000 + Math.floor(Math.random() * 10000);
     const child = spawn(process.execPath, [serverEntry], {
       env: {
@@ -295,6 +295,11 @@ for (const authCase of authCases) {
     });
 
     let ws: WebSocket | undefined;
+    t.after(() => {
+      ws?.terminate();
+      child.kill('SIGTERM');
+    });
+
 
     try {
       await waitForHealth(port);
@@ -369,7 +374,7 @@ test('authentication disabled allows joining without a token', { timeout: 10000 
   }
 });
 
-test('authentication enabled without a secret fails startup', { timeout: 5000 }, async () => {
+test('authentication enabled without a secret fails startup', { timeout: 5000 }, async (t) => {
   const child = spawn(process.execPath, [serverEntry], {
     env: {
       ...process.env,
@@ -378,6 +383,8 @@ test('authentication enabled without a secret fails startup', { timeout: 5000 },
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
+
+  t.after(() => { child.kill('SIGTERM'); });
 
   let stderr = '';
   child.stderr.on('data', (data) => {
@@ -397,7 +404,7 @@ test('authentication enabled without a secret fails startup', { timeout: 5000 },
   }
 });
 
-test('authenticated client cannot switch to an unauthorized room', { timeout: 10000 }, async () => {
+test('authenticated client cannot switch to an unauthorized room', { timeout: 10000 }, async (t) => {
   const port = 20000 + Math.floor(Math.random() * 10000);
   const child = spawn(process.execPath, [serverEntry], {
     env: {
@@ -410,6 +417,11 @@ test('authenticated client cannot switch to an unauthorized room', { timeout: 10
   });
 
   let ws: WebSocket | undefined;
+  t.after(() => {
+    ws?.terminate();
+    child.kill('SIGTERM');
+  });
+
 
   try {
     await waitForHealth(port);

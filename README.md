@@ -162,7 +162,12 @@ Authentication is disabled by default for local development.
 To enable authentication:
 
 ```bash
-AUTH_ENABLED=true AUTH_SECRET="$(openssl rand -hex 32)" npm start
+# Generate a secret once:
+openssl rand -hex 32
+
+# Store it securely and share it with the token-issuing backend.
+# Load the same stored secret into AUTH_SECRET on every restart.
+AUTH_ENABLED=true AUTH_SECRET="${AUTH_SECRET:?Set the stored signing secret}" npm start
 ```
 
 When authentication is enabled, clients must include a signed JWT
