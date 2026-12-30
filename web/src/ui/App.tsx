@@ -371,7 +371,7 @@ export function App() {
               persisted.snapshot.byteLength >= 3 &&
               persisted.snapshot[0] === 0x5a &&
               persisted.snapshot[1] === 0x53 &&
-              persisted.snapshot[2] === 0x01;
+              persisted.snapshot[2] >= 0x01;
             if (isCompactSnap) {
               const result = await callWorker<Extract<WorkerResponse, { type: 'applyCompactSnapshot' }>>({
                 type: 'applyCompactSnapshot', snapshot: persisted.snapshot,

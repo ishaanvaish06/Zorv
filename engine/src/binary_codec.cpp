@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace crdt::codec {
+namespace crdt::codec { void write_format_header(std::vector<uint8_t>& out, uint8_t kind, uint8_t version, uint8_t min_reader_version, uint16_t flags) { out.push_back(static_cast<uint8_t>('Z')); out.push_back(kind); out.push_back(version); out.push_back(min_reader_version); out.push_back(static_cast<uint8_t>(flags & 0xFFU)); out.push_back(static_cast<uint8_t>((flags >> 8U) & 0xFFU)); out.push_back(static_cast<uint8_t>(kFormatHeaderSize & 0xFFU)); out.push_back(static_cast<uint8_t>((kFormatHeaderSize >> 8U) & 0xFFU)); } bool parse_format_header(std::span<const uint8_t> data, uint8_t kind, uint8_t supported_version, FormatHeader& header, std::size_t& payload_offset) { if (data.size() < kFormatHeaderSize || data[0] != static_cast<uint8_t>('Z') || data[1] != kind) return false; header.version = data[2]; header.min_reader_version = data[3]; header.flags = static_cast<uint16_t>(data[4] | (static_cast<uint16_t>(data[5]) << 8U)); header.header_len = static_cast<uint16_t>(data[6] | (static_cast<uint16_t>(data[7]) << 8U)); if (header.version == 0 || header.min_reader_version == 0 || header.min_reader_version > supported_version || header.header_len < kFormatHeaderSize || header.header_len > data.size()) return false; payload_offset = header.header_len; return true; }
 
 namespace {
 
@@ -656,7 +656,7 @@ std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_
     }
 
     std::vector<uint8_t> out;
-    out.reserve(saturating_add(16, saturating_add(inserts.size() * 8, deletes.size() * 4)));
+    out.reserve(saturating_add(16, saturating_add(inserts.size() * 8, deletes.size() * 4))); write_format_header(out, static_cast<uint8_t>('D'), kDeltaVersion, kDeltaMinReaderVersion);
     out.push_back(kCodecVersion);
     out.push_back(static_cast<uint8_t>(ContainerTag::DocDelta));
 
@@ -743,7 +743,7 @@ std::vector<uint8_t> encode_delta(const YataDoc& doc, const StateVector& remote_
     return out;
 }
 
-bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) {
+bool apply_delta(YataDoc& doc, std::span<const uint8_t> data, uint32_t* integrated_count) { if (data.size() >= 2 && data[0] == static_cast<uint8_t>('Z') && data[1] == static_cast<uint8_t>('D')) { FormatHeader header; std::size_t payload_offset = 0; if (!parse_format_header(data, static_cast<uint8_t>('D'), kDeltaVersion, header, payload_offset)) return false; data = data.subspan(payload_offset); }
     if (data.size() >= 2 &&
         data[0] == kCodecVersion &&
         data[1] == static_cast<uint8_t>(ContainerTag::DocDelta)) {

@@ -14,7 +14,7 @@
 
 namespace crdt::codec {
 
-inline constexpr uint8_t kCodecVersion = 1;
+inline constexpr uint8_t kCodecVersion = 1; inline constexpr uint8_t kDeltaVersion = 1; inline constexpr uint8_t kDeltaMinReaderVersion = 1; inline constexpr uint8_t kSnapshotVersion = 2; inline constexpr uint8_t kSnapshotMinReaderVersion = 2; inline constexpr std::size_t kFormatHeaderSize = 8; struct FormatHeader { uint8_t version = 0; uint8_t min_reader_version = 0; uint16_t flags = 0; uint16_t header_len = 0; }; void write_format_header(std::vector<uint8_t>& out, uint8_t kind, uint8_t version, uint8_t min_reader_version, uint16_t flags = 0); bool parse_format_header(std::span<const uint8_t> data, uint8_t kind, uint8_t supported_version, FormatHeader& header, std::size_t& payload_offset);
 
 enum class ContainerTag : uint8_t {
     DocDelta = 0x01,

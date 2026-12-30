@@ -282,6 +282,8 @@ const authCases = [
 
 for (const authCase of authCases) {
   test(`room authentication: ${authCase.name}`, { timeout: 10000 }, async (t) => {
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  test(`signaling server shuts down cleanly on ${signal} and closes active WebSocket clients with 1001`, async () => {
     const port = 20000 + Math.floor(Math.random() * 10000);
     const child = spawn(process.execPath, [serverEntry], {
       env: {
@@ -472,3 +474,45 @@ test('authenticated client cannot switch to an unauthorized room', { timeout: 10
     child.kill('SIGTERM');
   }
 });
+    try {
+      await waitForHealth(port);
+
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      await waitForOpen(ws);
+
+      const roomPeers = nextJsonMessage(ws);
+      ws.send(JSON.stringify({ type: 'join-room', roomId: 'room-shutdown', peerId: 'peer-1' }));
+      assert.deepEqual(await roomPeers, { type: 'room-peers', roomId: 'room-shutdown', peers: [] });
+
+      const closed = new Promise<{ code: number; reason: string }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => rejectClose(new Error('Timed out waiting for WebSocket close')), 3000);
+        ws.once('close', (code, reason) => {
+          clearTimeout(timer);
+          resolveClose({ code, reason: reason.toString() });
+        });
+      });
+
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
+        const timer = setTimeout(() => rejectExit(new Error('Timed out waiting for server exit')), 3000);
+        child.once('exit', (code, exitSignal) => {
+          clearTimeout(timer);
+          resolveExit({ code, signal: exitSignal });
+        });
+      });
+
+      child.kill(signal);
+
+      const closeResult = await closed;
+      assert.equal(closeResult.code, 1001);
+      assert.equal(closeResult.reason, 'Server shutting down');
+
+      const exitResult = await exited;
+      assert.equal(exitResult.code, 0);
+      assert.equal(exitResult.signal, null);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  });
+}

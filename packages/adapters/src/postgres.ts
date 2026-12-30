@@ -19,6 +19,15 @@ export class PostgresPersistenceAdapter implements PersistenceAdapter {
     this.client = client;
   }
 
+  async ping(): Promise<boolean> {
+    try {
+      await this.client.query('SELECT 1');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async init(): Promise<void> {
     if (this.initialized) {
       return;

@@ -418,8 +418,10 @@ function gracefulShutdown(): void {
   clearInterval(heartbeat);
 
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+    if (client.readyState === WebSocket.OPEN) {
       client.close(1001, 'Server shutting down');
+    } else if (client.readyState === WebSocket.CONNECTING) {
+      client.terminate();
     }
   }
 
@@ -427,6 +429,7 @@ function gracefulShutdown(): void {
     server.close(() => {
       process.exit(0);
     });
+    server.closeIdleConnections?.();
   });
 
   setTimeout(() => {

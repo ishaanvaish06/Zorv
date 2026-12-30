@@ -1,0 +1,96 @@
+name: Thank Contributors
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  thank-contributor:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check star status and thank contributor
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prNumber = context.payload.pull_request.number;
+            const username = context.payload.pull_request.user.login;
+
+            const isBot = (login) =>
+              !login || login.endsWith('[bot]') || login === 'github-actions';
+
+            if (isBot(username)) {
+              core.info(`Skipping bot account: ${username}`);
+              return;
+            }
+
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNumber,
+                per_page: 100,
+              });
+
+              const alreadyThanked = comments.some(
+                (c) =>
+                  c.body &&
+                  c.body.includes(`@${username}`) &&
+                  c.body.includes("we'd really appreciate a star")
+              );
+
+              if (alreadyThanked) {
+                core.info(`Already thanked @${username} on PR #${prNumber}`);
+                return;
+              }
+
+              let hasStarred = false;
+              let page = 1;
+              while (true) {
+                const { data: stargazers } = await github.rest.activity.listStargazersForRepo({
+                  owner,
+                  repo,
+                  per_page: 100,
+                  page,
+                });
+
+                if (stargazers.some((u) => u.login && u.login.toLowerCase() === username.toLowerCase())) {
+                  hasStarred = true;
+                  break;
+                }
+
+                if (stargazers.length < 100) {
+                  break;
+                }
+                page += 1;
+              }
+
+              if (hasStarred) {
+                core.info(`@${username} has already starred ${owner}/${repo}. Skipping comment.`);
+                return;
+              }
+
+              const body = `@${username} Thanks for contributing! If you enjoy using this repository, we'd really appreciate a star. No pressure at all — your contribution already means a lot to us!`;
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+
+              core.info(`Posted thank-you comment for @${username} on PR #${prNumber}.`);
+            } catch (error) {
+              const status = error?.status ?? 'unknown';
+              core.warning(`Could not complete thank-contributors check (status ${status}): ${error?.message ?? error}`);
+            }

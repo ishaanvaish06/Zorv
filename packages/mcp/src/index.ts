@@ -34,10 +34,13 @@ interface RoomState {
   meta: ZorvMap;
   presenceKeys: Set<string>;
   leaseKeys: Set<string>;
+  snapshots: Map<string, string>;
 }
 
 const DEFAULT_TTL_MS = 30_000;
 const MAX_TTL_MS = 3_600_000;
+const MAX_SNAPSHOTS = 256;
+const MAX_DIFF_MATRIX_CELLS = 2_000_000;
 const PRESENCE_PREFIX = 'presence:';
 const LEASE_PREFIX = 'lease:';
 
@@ -54,6 +57,14 @@ const TOOLS = [
         initialText: { type: 'string', description: 'Optional initial text when creating a new buffer' },
       },
       required: ['roomId'],
+    },
+  },
+  {
+    name: 'zorv_list_buffers',
+    description: 'List the room IDs of all open buffers as a JSON array',
+    inputSchema: {
+      type: 'object',
+      properties: {},
     },
   },
   {
@@ -158,6 +169,45 @@ const TOOLS = [
         roomId: { type: 'string', description: 'Unique buffer / room identifier' },
       },
       required: ['roomId'],
+    },
+  },
+  {
+    name: 'zorv_diff',
+    description:
+      'Compute a structured line and/or character diff between two document snapshots (fromText/toText) or between a baseline snapshot/state vector and the current room buffer',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: {
+          type: 'string',
+          description: 'Open buffer / room identifier (required when diffing against current room state)',
+        },
+        fromText: {
+          type: 'string',
+          description: 'Baseline snapshot text when diffing two explicit snapshots (use with toText)',
+        },
+        toText: {
+          type: 'string',
+          description: 'Target snapshot text when diffing two explicit snapshots (use with fromText)',
+        },
+        baselineText: {
+          type: 'string',
+          description: 'Baseline text to compare against the current text of roomId',
+        },
+        baselineStateVectorHex: {
+          type: 'string',
+          description: 'Hex-encoded baseline state vector (e.g. from zorv_inspect_document) to compare against current roomId state',
+        },
+        baselineStateVectorBase64: {
+          type: 'string',
+          description: 'Base64-encoded baseline state vector to compare against current roomId state',
+        },
+        granularity: {
+          type: 'string',
+          enum: ['line', 'char', 'both'],
+          description: 'Diff granularity: line, char, or both (default: both)',
+        },
+      },
     },
   },
   {
@@ -298,6 +348,237 @@ function findConflictingLease(
   return leases.find((lease) => lease.agentId !== agentId && rangesOverlap(lease.start, lease.end, start, end));
 }
 
+function recordRoomSnapshot(room: RoomState): string {
+  const svHex = Buffer.from(room.doc.getStateVector()).toString('hex');
+  if (room.snapshots.has(svHex)) {
+    room.snapshots.delete(svHex);
+  }
+  room.snapshots.set(svHex, room.doc.getText());
+  while (room.snapshots.size > MAX_SNAPSHOTS) {
+    const oldestKey = room.snapshots.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    room.snapshots.delete(oldestKey);
+  }
+  return svHex;
+}
+
+type DiffOpKind = 'equal' | 'insert' | 'delete';
+
+interface LineDiffOp {
+  op: DiffOpKind;
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+interface CharDiffOp {
+  op: DiffOpKind;
+  text: string;
+  oldIndex: number;
+  newIndex: number;
+}
+
+function splitLines(text: string): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  return text.split('\n');
+}
+
+function computeLcsOps<T>(a: readonly T[], b: readonly T[]): Array<{ op: DiffOpKind; value: T }> {
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+
+  const ops: Array<{ op: DiffOpKind; value: T }> = [];
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ op: 'equal', value: a[i] });
+  }
+
+  const m = midA.length;
+  const n = midB.length;
+  if (m === 0) {
+    for (let j = 0; j < n; j++) {
+      ops.push({ op: 'insert', value: midB[j] });
+    }
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) {
+      ops.push({ op: 'delete', value: midA[i] });
+    }
+  } else if ((m + 1) * (n + 1) > MAX_DIFF_MATRIX_CELLS) {
+    // Bounded fallback for very large edits so memory stays predictable.
+    for (let i = 0; i < m; i++) {
+      ops.push({ op: 'delete', value: midA[i] });
+    }
+    for (let j = 0; j < n; j++) {
+      ops.push({ op: 'insert', value: midB[j] });
+    }
+  } else {
+    const stride = n + 1;
+    const dp = new Uint32Array((m + 1) * stride);
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) {
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+        } else {
+          const down = dp[(i + 1) * stride + j];
+          const right = dp[i * stride + (j + 1)];
+          dp[i * stride + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ op: 'equal', value: midA[i] });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+        ops.push({ op: 'delete', value: midA[i] });
+        i++;
+      } else {
+        ops.push({ op: 'insert', value: midB[j] });
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ op: 'delete', value: midA[i++] });
+    }
+    while (j < n) {
+      ops.push({ op: 'insert', value: midB[j++] });
+    }
+  }
+
+  for (let k = 0; k < suffix; k++) {
+    ops.push({ op: 'equal', value: a[a.length - suffix + k] });
+  }
+  return ops;
+}
+
+function computeLineDiff(fromText: string, toText: string): {
+  ops: LineDiffOp[];
+  summary: { insertedLines: number; deletedLines: number; unchangedLines: number };
+  unified: string;
+} {
+  const raw = computeLcsOps(splitLines(fromText), splitLines(toText));
+  const ops: LineDiffOp[] = [];
+  let oldLine = 1;
+  let newLine = 1;
+  let insertedLines = 0;
+  let deletedLines = 0;
+  let unchangedLines = 0;
+  const unifiedLines: string[] = [];
+
+  for (const item of raw) {
+    if (item.op === 'equal') {
+      ops.push({ op: 'equal', text: item.value, oldLine, newLine });
+      unifiedLines.push(` ${item.value}`);
+      oldLine++;
+      newLine++;
+      unchangedLines++;
+    } else if (item.op === 'delete') {
+      ops.push({ op: 'delete', text: item.value, oldLine });
+      unifiedLines.push(`-${item.value}`);
+      oldLine++;
+      deletedLines++;
+    } else {
+      ops.push({ op: 'insert', text: item.value, newLine });
+      unifiedLines.push(`+${item.value}`);
+      newLine++;
+      insertedLines++;
+    }
+  }
+
+  return {
+    ops,
+    summary: { insertedLines, deletedLines, unchangedLines },
+    unified: unifiedLines.join('\n'),
+  };
+}
+
+function computeCharDiff(fromText: string, toText: string): {
+  ops: CharDiffOp[];
+  summary: { insertedChars: number; deletedChars: number; unchangedChars: number };
+} {
+  const raw = computeLcsOps(Array.from(fromText), Array.from(toText));
+  const ops: CharDiffOp[] = [];
+  let oldIndex = 0;
+  let newIndex = 0;
+  let insertedChars = 0;
+  let deletedChars = 0;
+  let unchangedChars = 0;
+
+  for (const item of raw) {
+    const prev = ops[ops.length - 1];
+    if (prev && prev.op === item.op) {
+      prev.text += item.value;
+    } else {
+      ops.push({ op: item.op, text: item.value, oldIndex, newIndex });
+    }
+    if (item.op === 'equal') {
+      oldIndex++;
+      newIndex++;
+      unchangedChars++;
+    } else if (item.op === 'delete') {
+      oldIndex++;
+      deletedChars++;
+    } else {
+      newIndex++;
+      insertedChars++;
+    }
+  }
+
+  return {
+    ops,
+    summary: { insertedChars, deletedChars, unchangedChars },
+  };
+}
+
+function decodeStateVectorArg(args: Record<string, unknown>): { bytes: Uint8Array; hex: string } {
+  const hasHex = args.baselineStateVectorHex !== undefined;
+  const hasB64 = args.baselineStateVectorBase64 !== undefined;
+  if (hasHex && hasB64) {
+    throw new Error('Specify only one of baselineStateVectorHex or baselineStateVectorBase64');
+  }
+  if (hasHex) {
+    const rawHex = args.baselineStateVectorHex;
+    if (typeof rawHex !== 'string') {
+      throw new Error('baselineStateVectorHex must be a string');
+    }
+    const normalized = rawHex.trim().toLowerCase();
+    if (normalized.length % 2 !== 0 || (normalized.length > 0 && !/^[0-9a-f]+$/.test(normalized))) {
+      throw new Error('baselineStateVectorHex must be a valid even-length hex string');
+    }
+    const bytes = new Uint8Array(Buffer.from(normalized, 'hex'));
+    return { bytes, hex: normalized };
+  }
+  const rawB64 = args.baselineStateVectorBase64;
+  if (typeof rawB64 !== 'string') {
+    throw new Error('baselineStateVectorBase64 must be a string');
+  }
+  const trimmed = rawB64.trim();
+  if (trimmed.length > 0 && !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
+    throw new Error('baselineStateVectorBase64 must be a valid base64 string');
+  }
+  const bytes = new Uint8Array(Buffer.from(trimmed, 'base64'));
+  return { bytes, hex: Buffer.from(bytes).toString('hex') };
+}
+
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (name === 'zorv_open_buffer') {
     const roomId = requireRoomId(args);
@@ -317,11 +598,18 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
       if (typeof args.initialText === 'string' && args.initialText.length > 0) {
         doc.insert(0, args.initialText);
       }
-      room = { doc, meta, presenceKeys: new Set(), leaseKeys: new Set() };
+      room = { doc, meta, presenceKeys: new Set(), leaseKeys: new Set(), snapshots: new Map() };
+      recordRoomSnapshot(room);
       rooms.set(roomId, room);
     }
     return {
       content: [{ type: 'text', text: room.doc.getText() }],
+    };
+  }
+
+  if (name === 'zorv_list_buffers') {
+    return {
+      content: [{ type: 'text', text: JSON.stringify([...rooms.keys()]) }],
     };
   }
 
@@ -359,6 +647,7 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     if (insertText.length > 0) {
       room.doc.insert(index, insertText);
     }
+    recordRoomSnapshot(room);
     return {
       content: [{ type: 'text', text: room.doc.getText() }],
     };
@@ -376,6 +665,7 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     const room = requireRoom(roomId);
     const stats = room.doc.getStats();
     const stateVector = room.doc.getStateVector();
+    recordRoomSnapshot(room);
     const now = Date.now();
     const summary = {
       roomId,
@@ -540,6 +830,98 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
           text: JSON.stringify({ roomId, leases, presence, metaDeltaBytes }),
         },
       ],
+    };
+  }
+
+  if (name === 'zorv_diff') {
+    const rawGranularity = args.granularity ?? 'both';
+    if (rawGranularity !== 'line' && rawGranularity !== 'char' && rawGranularity !== 'both') {
+      throw new Error("granularity must be one of 'line', 'char', or 'both'");
+    }
+    const granularity = rawGranularity;
+
+    const hasExplicitPair = args.fromText !== undefined || args.toText !== undefined;
+    const hasBaselineText = args.baselineText !== undefined;
+    const hasBaselineSv =
+      args.baselineStateVectorHex !== undefined || args.baselineStateVectorBase64 !== undefined;
+
+    const selectedModes = [hasExplicitPair, hasBaselineText, hasBaselineSv].filter(Boolean).length;
+    if (selectedModes !== 1) {
+      throw new Error(
+        'Provide exactly one diff mode: (fromText + toText), (roomId + baselineText), or (roomId + baselineStateVectorHex/baselineStateVectorBase64)',
+      );
+    }
+
+    let mode: 'snapshots' | 'room_baseline_text' | 'room_state_vector';
+    let fromText: string;
+    let toText: string;
+    let roomId: string | undefined;
+    let deltaBytes: number | undefined;
+    let currentStateVector: { byteLength: number; hex: string; base64: string } | undefined;
+
+    if (hasExplicitPair) {
+      if (typeof args.fromText !== 'string' || typeof args.toText !== 'string') {
+        throw new Error('Both fromText and toText must be strings');
+      }
+      mode = 'snapshots';
+      fromText = args.fromText;
+      toText = args.toText;
+    } else {
+      roomId = requireRoomId(args);
+      const room = requireRoom(roomId);
+      toText = room.doc.getText();
+      const svBytes = room.doc.getStateVector();
+      const svHex = Buffer.from(svBytes).toString('hex');
+      currentStateVector = {
+        byteLength: svBytes.byteLength,
+        hex: svHex,
+        base64: Buffer.from(svBytes).toString('base64'),
+      };
+
+      if (hasBaselineText) {
+        if (typeof args.baselineText !== 'string') {
+          throw new Error('baselineText must be a string');
+        }
+        mode = 'room_baseline_text';
+        fromText = args.baselineText;
+        deltaBytes = room.doc.encodeDelta().byteLength;
+      } else {
+        mode = 'room_state_vector';
+        const baselineSv = decodeStateVectorArg(args);
+        deltaBytes = room.doc.encodeDelta(baselineSv.bytes).byteLength;
+        if (baselineSv.hex === svHex) {
+          fromText = toText;
+        } else if (baselineSv.bytes.byteLength === 0) {
+          fromText = '';
+        } else {
+          const recorded = room.snapshots.get(baselineSv.hex);
+          if (recorded === undefined) {
+            throw new Error(
+              `Unknown baseline state vector for roomId: ${roomId}; inspect or open the buffer at the baseline state first, or pass baselineText`,
+            );
+          }
+          fromText = recorded;
+        }
+      }
+    }
+
+    const lineDiff = granularity === 'line' || granularity === 'both' ? computeLineDiff(fromText, toText) : undefined;
+    const charDiff = granularity === 'char' || granularity === 'both' ? computeCharDiff(fromText, toText) : undefined;
+
+    const payload = {
+      mode,
+      ...(roomId !== undefined ? { roomId } : {}),
+      changed: fromText !== toText,
+      fromLength: fromText.length,
+      toLength: toText.length,
+      ...(deltaBytes !== undefined ? { deltaBytes } : {}),
+      ...(currentStateVector !== undefined ? { currentStateVector } : {}),
+      ...(lineDiff !== undefined ? { lineDiff: { ops: lineDiff.ops, summary: lineDiff.summary }, unified: lineDiff.unified } : {}),
+      ...(charDiff !== undefined ? { charDiff } : {}),
+    };
+
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
     };
   }
 
