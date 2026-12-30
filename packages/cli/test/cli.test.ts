@@ -328,6 +328,38 @@ test('cli --format json emits structured JSON startup payload and rejects invali
   rmSync(dir, { recursive: true, force: true });
 });
 
+test('cli prints help with --help and -h and exits 0', async () => {
+  const runHelp = (args: string[]) =>
+    new Promise<{ code: number | null; stdout: string }>((resolveRun, rejectRun) => {
+      const child = spawn(process.execPath, [cliEntry, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.once('error', rejectRun);
+      child.once('close', (code) => resolveRun({ code, stdout }));
+    });
+
+  for (const flag of ['--help', '-h']) {
+    const root = await runHelp([flag]);
+    assert.equal(root.code, 0);
+    assert.ok(root.stdout.includes('Usage:'));
+    assert.ok(root.stdout.includes('export'));
+    assert.ok(root.stdout.includes('--read-only'));
+    assert.ok(root.stdout.includes('--format'));
+    assert.ok(root.stdout.includes('Examples:'));
+
+    const fileHelp = await runHelp(['notes.md', flag]);
+    assert.equal(fileHelp.code, 0);
+    assert.ok(fileHelp.stdout.includes('Examples:'));
+
+    const exportHelp = await runHelp(['export', flag]);
+    assert.equal(exportHelp.code, 0);
+    assert.ok(exportHelp.stdout.includes('zorv export'));
+    assert.ok(exportHelp.stdout.includes('--out'));
+  }
+});
+
 test('cli export subcommand connects to active room and writes document state to output file', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-export-'));
   const srcPath = join(dir, 'source.md');

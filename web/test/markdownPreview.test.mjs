@@ -57,3 +57,16 @@ test('preserves existing unordered and ordered lists', () => {
   assert.match(html, /First item/);
   assert.match(html, /Second item/);
 });
+
+test('escapes raw HTML inside fenced code and in ordinary text', () => {
+  const html = renderMarkdown('```html\n<b>literal</b>\n```\n\n<i>text</i>');
+  assert.ok(html.includes('<pre><code>&lt;b&gt;literal&lt;/b&gt;</code></pre>'));
+  assert.ok(html.includes('<p>&lt;i&gt;text&lt;/i&gt;</p>'));
+});
+
+test('renders safe links and keeps only the label for unsupported schemes', () => {
+  const html = renderMarkdown('[docs](https://example.org) [other](custom:page)');
+  assert.ok(html.includes('<a href="https://example.org"'));
+  assert.ok(html.includes('>docs</a> other'));
+  assert.doesNotMatch(html, /custom:page/);
+});
