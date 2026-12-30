@@ -38,3 +38,8 @@ target_compile_options(fuzz_convergence PRIVATE
 )
 
 add_test(NAME fuzz_convergence COMMAND fuzz_convergence)
+
+add_executable(map_list_convergence tests/map_list_convergence.cpp)
+target_link_libraries(map_list_convergence PRIVATE crdt_engine)
+target_compile_options(map_list_convergence PRIVATE -Wall -Wextra -Werror)
+add_test(NAME map_list_convergence COMMAND map_list_convergence)
