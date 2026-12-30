@@ -1,7 +1,11 @@
 trace,engine,ops_per_sec,struct_bytes_per_char,alloc_bytes_per_char,wasm_initial_bytes,wire_bytes,p99_insert_ms,elapsed_ms
-"Trace A: 50k Sequential Inserts","Zorv C++20 WASM",1451836.99,1.0026,27.5251,2097152,50008,0.003196,34.439
-"Trace A: 50k Sequential Inserts","Yjs (JS)",413178.60,1.0004,70.6702,0,50018,0.007534,121.013
-"Trace B: 50k Random Inserts/Deletes","Zorv C++20 WASM",614011.59,226.9031,323.4227,4194304,481462,0.006763,81.432
-"Trace B: 50k Random Inserts/Deletes","Yjs (JS)",162656.92,31.0522,921.4370,0,616635,0.020699,307.395
-"Trace C: 2-Peer Anti-Entropy Merge (10k ops)","Zorv C++20 WASM",746127.56,177.8504,0.0000,25362432,94764,0.004859,13.403
-"Trace C: 2-Peer Anti-Entropy Merge (10k ops)","Yjs (JS)",446694.21,21.0029,1356.5279,0,129063,0.012373,22.387
+"Trace A: 50k Sequential Inserts","Zorv C++20 WASM",485606.62,1.0026,27.5251,2097152,50008,0.006400,102.964
+"Trace A: 50k Sequential Inserts","Yjs (JS)",217820.89,1.0004,97.0490,0,50018,0.015300,229.546
+"Trace B: 50k Random Inserts/Deletes","Zorv C++20 WASM",224434.85,226.9031,323.4227,4194304,481462,0.023200,222.782
+"Trace B: 50k Random Inserts/Deletes","Yjs (JS)",69689.07,31.0522,909.4467,0,616635,0.063800,717.473
+"Trace C: 2-Peer Anti-Entropy Merge (10k ops)","Zorv C++20 WASM",401221.32,177.8504,0.0000,25362432,94764,0.024500,24.924
+"Trace C: 2-Peer Anti-Entropy Merge (10k ops)","Yjs (JS)",287764.82,22.2604,1587.5346,0,129063,0.035900,34.751
+"Trace D: 2-Peer Delta Sync Convergence (1k ops/peer)","Zorv C++20 WASM",946073.79,0.0000,0.0000,0,22046,0.925400,2.114
+"Trace D: 2-Peer Delta Sync Convergence (1k ops/peer)","Yjs (JS)",167140.23,0.0000,0.0000,0,46294,6.304200,11.966
+"Trace E: 5-Peer Delta Sync Convergence (500 ops/peer)","Zorv C++20 WASM",209654.15,0.0000,0.0000,0,104568,0.718200,11.924
+"Trace E: 5-Peer Delta Sync Convergence (500 ops/peer)","Yjs (JS)",44244.26,0.0000,0.0000,0,117048,5.450300,56.504

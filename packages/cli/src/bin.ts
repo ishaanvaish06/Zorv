@@ -125,6 +125,53 @@ function encodeFrame(tag: number, payload: Uint8Array): Uint8Array {
 
 type OutputFormat = 'text' | 'json';
 
+const HELP_TEXT = `Usage:
+  zorv <file> [options]
+  zorv export <share-url|ws-url> --out <file> [options]
+
+Commands:
+  export    Export the current document state from an active room
+
+Options:
+  --url <web-url>         Base URL of the Zorv web app (default: http://localhost:5173)
+  --host <addr>           Interface address to bind (default: 127.0.0.1)
+  --port <num>            WebSocket port to bind (default: 8080)
+  --relay <wss-url>       External WebSocket relay URL to embed in the share link
+  --no-color              Disable ANSI colors in terminal output
+  --read-only             Receive remote updates without broadcasting local edits
+  --format <text|json>    Output format (default: text)
+  -h, --help              Show this help message
+
+Export options:
+  -o, --out <file>        Output file path (required)
+  --key <base64url-key>   Decryption key (read from share URL hash when omitted)
+  --timeout <ms>          Timeout in milliseconds (default: 5000)
+  --format <text|json>    Output format (default: text)
+
+Examples:
+  zorv notes.md
+  zorv notes.md --port 8080 --read-only --format json
+  zorv notes.md --relay wss://relay.example.com
+  zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md`;
+
+const EXPORT_HELP_TEXT = `Usage:
+  zorv export <share-url|ws-url> --out <file> [options]
+
+Options:
+  -o, --out <file>        Output file path (required)
+  --key <base64url-key>   Decryption key (read from share URL hash when omitted)
+  --timeout <ms>          Timeout in milliseconds (default: 5000)
+  --format <text|json>    Output format (default: text)
+  -h, --help              Show this help message
+
+Examples:
+  zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md
+  zorv export ws://localhost:8080 --key <base64url-key> --out notes.md`;
+
+function isHelpFlag(arg: string): boolean {
+  return arg === '--help' || arg === '-h';
+}
+
 function parseArgs(argv: string[]): {
   filePath: string;
   baseUrl: string;
@@ -192,8 +239,158 @@ function parseArgs(argv: string[]): {
   };
 }
 
+function parseExportArgs(argv: string[]): {
+  wsUrl: string;
+  keyB64: string;
+  outPath: string;
+  timeoutMs: number;
+  format: OutputFormat;
+} {
+  let targetUrl = '';
+  let outPath = '';
+  let keyB64 = '';
+  let timeoutMs = 5000;
+  let format: OutputFormat = 'text';
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if ((arg === '--out' || arg === '-o') && argv[i + 1]) {
+      outPath = argv[++i];
+    } else if (arg === '--key' && argv[i + 1]) {
+      keyB64 = argv[++i];
+    } else if (arg === '--timeout' && argv[i + 1]) {
+      const parsed = Number.parseInt(argv[++i], 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        timeoutMs = parsed;
+      }
+    } else if (arg === '--format' || arg.startsWith('--format=')) {
+      const value = arg.startsWith('--format=') ? arg.slice('--format='.length) : argv[++i];
+      if (value !== 'text' && value !== 'json') {
+        console.error(`Invalid --format value: ${value ?? '(missing)'}. Expected "text" or "json".`);
+        process.exit(1);
+      }
+      format = value;
+    } else if (!arg.startsWith('-') && !targetUrl) {
+      targetUrl = arg;
+    }
+  }
+
+  let wsUrl = targetUrl;
+  if (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) {
+    const parsed = new URL(targetUrl);
+    wsUrl = parsed.searchParams.get('ws') ?? '';
+    if (!keyB64 && parsed.hash) {
+      keyB64 = new URLSearchParams(parsed.hash.slice(1)).get('key') ?? '';
+    }
+  }
+
+  if (!wsUrl || !keyB64 || !outPath) {
+    console.error(
+      'Usage: zorv export <share-url|ws-url> --out <file> [--key <base64url-key>] [--timeout <ms>] [--format text|json]',
+    );
+    process.exit(1);
+  }
+
+  return { wsUrl, keyB64, outPath: resolve(outPath), timeoutMs, format };
+}
+
+async function runExport(argv: string[]): Promise<void> {
+  const { wsUrl, keyB64, outPath, timeoutMs, format } = parseExportArgs(argv);
+  const rawKey = Buffer.from(keyB64, 'base64url');
+  const roomKey = await webcrypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+  const doc = await ZorvDoc.create();
+
+  await new Promise<void>((resolveExport, rejectExport) => {
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    let settled = false;
+
+    const finish = (err?: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      ws.terminate();
+      if (err) {
+        rejectExport(err);
+      } else {
+        resolveExport();
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Timed out after ${timeoutMs}ms waiting for room state from ${wsUrl}`));
+    }, timeoutMs);
+
+    ws.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+
+    ws.on('message', (raw, isBinary) => {
+      if (!isBinary) {
+        return;
+      }
+      void (async () => {
+        try {
+          const data = rawDataToUint8Array(raw as Buffer | ArrayBuffer | Buffer[]);
+          if (data.byteLength === 0) {
+            return;
+          }
+          const tag = data[0];
+          const body = data.subarray(1);
+          const plain = await decryptPayload(roomKey, body, tag);
+          if (!plain) {
+            return;
+          }
+          if (tag === FRAME_STATE_VECTOR) {
+            const emptySv = doc.getStateVector();
+            const encSv = await encryptPayload(roomKey, emptySv, FRAME_STATE_VECTOR);
+            ws.send(encodeFrame(FRAME_STATE_VECTOR, encSv));
+          } else if (tag === FRAME_DELTA) {
+            doc.applyDelta(plain);
+            const text = doc.getText();
+            atomicWriteFile(outPath, text);
+            if (format === 'json') {
+              console.log(
+                JSON.stringify({
+                  status: 'exported',
+                  outPath,
+                  bytes: Buffer.byteLength(text, 'utf8'),
+                }),
+              );
+            } else {
+              console.log(`Exported ${Buffer.byteLength(text, 'utf8')} bytes to ${outPath}`);
+            }
+            finish();
+          }
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    });
+  });
+
+  doc.destroy();
+}
+
 async function main(): Promise<void> {
-  const { filePath, baseUrl, host, port, relayUrl, noColor, readOnly, format } = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'export') {
+    if (argv.slice(1).some(isHelpFlag)) {
+      console.log(EXPORT_HELP_TEXT);
+      return;
+    }
+    await runExport(argv.slice(1));
+    return;
+  }
+  if (argv.some(isHelpFlag)) {
+    console.log(HELP_TEXT);
+    return;
+  }
+
+  const { filePath, baseUrl, host, port, relayUrl, noColor, readOnly, format } = parseArgs(argv);
   const colorEnabled = !noColor && !process.env.NO_COLOR && format === 'text';
   const paint = (code: string, text: string): string => (colorEnabled ? `\x1b[${code}m${text}\x1b[0m` : text);
 

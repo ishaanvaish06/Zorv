@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as Y from 'yjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -12,7 +12,7 @@ const wasmJsPath = existsSync(trackedWasmBin) ? trackedWasmJs : fallbackWasmJs;
 const wasmBinPath = existsSync(trackedWasmBin) ? trackedWasmBin : fallbackWasmBin;
 const csvOutPath = resolve(__dirname, 'results.csv');
 
-const { default: createCrdtModule } = await import(wasmJsPath);
+const { default: createCrdtModule } = await import(pathToFileURL(wasmJsPath).href);
 const wasmBytes = readFileSync(wasmBinPath);
 
 const wasmMod = await createCrdtModule({
@@ -447,6 +447,99 @@ function runTraceCYjs() {
   };
 }
 
+function runMultiPeerSyncWasm(peerCount, opsPerPeer) {
+  const peers = [];
+  for (let p = 0; p < peerCount; p++) {
+    const w = new WasmCrdtWrapper(100 + p);
+    const rng = createRng(5000 + p);
+    for (let i = 0; i < opsPerPeer; i++) {
+      const pos = i === 0 ? 0 : Math.floor(rng() * (i + 1));
+      w.localInsert(pos, CHARS[i % CHARS.length]);
+    }
+    peers.push(w);
+  }
+
+  let wireBytes = 0;
+  const stepLatencies = [];
+  const t0 = performance.now();
+  // Round-robin delta sync: each peer exports its delta for each receiver's state vector
+  for (let sender = 0; sender < peerCount; sender++) {
+    for (let receiver = 0; receiver < peerCount; receiver++) {
+      if (sender === receiver) continue;
+      const sv = peers[receiver].getStateVector();
+      const delta = peers[sender].encodeDelta(sv);
+      wireBytes += delta.byteLength;
+      const ts = performance.now();
+      peers[receiver].applyDelta(delta);
+      stepLatencies.push(performance.now() - ts);
+    }
+  }
+  const elapsedMs = performance.now() - t0;
+  stepLatencies.sort((a, b) => a - b);
+
+  const totalOps = peerCount * opsPerPeer;
+  const opsPerSec = (totalOps / elapsedMs) * 1000;
+  const p99Ms = percentile(stepLatencies, 0.99);
+  const res = {
+    opsPerSec,
+    structBytesPerChar: 0,
+    allocBytesPerChar: 0,
+    wasmInitialBytes: 0,
+    wireBytes,
+    p99Ms,
+    elapsedMs,
+  };
+  for (const w of peers) w.destroy();
+  return res;
+}
+
+function runMultiPeerSyncYjs(peerCount, opsPerPeer) {
+  const peers = [];
+  for (let p = 0; p < peerCount; p++) {
+    const ydoc = new Y.Doc();
+    const ytext = ydoc.getText('doc');
+    const rng = createRng(5000 + p);
+    ydoc.transact(() => {
+      for (let i = 0; i < opsPerPeer; i++) {
+        const len = ytext.length;
+        const pos = len === 0 ? 0 : Math.floor(rng() * (len + 1));
+        ytext.insert(pos, CHARS[i % CHARS.length]);
+      }
+    });
+    peers.push(ydoc);
+  }
+
+  let wireBytes = 0;
+  const stepLatencies = [];
+  const t0 = performance.now();
+  for (let sender = 0; sender < peerCount; sender++) {
+    const delta = Y.encodeStateAsUpdate(peers[sender]);
+    wireBytes += delta.byteLength;
+    for (let receiver = 0; receiver < peerCount; receiver++) {
+      if (sender === receiver) continue;
+      const ts = performance.now();
+      Y.applyUpdate(peers[receiver], delta);
+      stepLatencies.push(performance.now() - ts);
+    }
+  }
+  const elapsedMs = performance.now() - t0;
+  stepLatencies.sort((a, b) => a - b);
+
+  const totalOps = peerCount * opsPerPeer;
+  const opsPerSec = (totalOps / elapsedMs) * 1000;
+  const p99Ms = percentile(stepLatencies, 0.99);
+  for (const ydoc of peers) ydoc.destroy();
+  return {
+    opsPerSec,
+    structBytesPerChar: 0,
+    allocBytesPerChar: 0,
+    wasmInitialBytes: 0,
+    wireBytes,
+    p99Ms,
+    elapsedMs,
+  };
+}
+
 // Warmup
 {
   const w = new WasmCrdtWrapper(99);
@@ -465,6 +558,10 @@ const rows = [
   { trace: 'Trace B: 50k Random Inserts/Deletes', engine: 'Yjs (JS)', ...runTraceBYjs() },
   { trace: 'Trace C: 2-Peer Anti-Entropy Merge (10k ops)', engine: 'Zorv C++20 WASM', ...runTraceCWasm() },
   { trace: 'Trace C: 2-Peer Anti-Entropy Merge (10k ops)', engine: 'Yjs (JS)', ...runTraceCYjs() },
+  { trace: 'Trace D: 2-Peer Delta Sync Convergence (1k ops/peer)', engine: 'Zorv C++20 WASM', ...runMultiPeerSyncWasm(2, 1000) },
+  { trace: 'Trace D: 2-Peer Delta Sync Convergence (1k ops/peer)', engine: 'Yjs (JS)', ...runMultiPeerSyncYjs(2, 1000) },
+  { trace: 'Trace E: 5-Peer Delta Sync Convergence (500 ops/peer)', engine: 'Zorv C++20 WASM', ...runMultiPeerSyncWasm(5, 500) },
+  { trace: 'Trace E: 5-Peer Delta Sync Convergence (500 ops/peer)', engine: 'Yjs (JS)', ...runMultiPeerSyncYjs(5, 500) },
 ];
 
 const mdLines = [

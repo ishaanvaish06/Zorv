@@ -73,4 +73,23 @@ export class SqlitePersistenceAdapter implements PersistenceAdapter {
       .all(roomId, seq) as Array<{ data: Uint8Array | Buffer }>;
     return rows.map((r) => new Uint8Array(r.data));
   }
+
+  async deleteRoom(roomId: string): Promise<void> {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM zorv_snapshots WHERE room_id = ?').run(roomId);
+      this.db.prepare('DELETE FROM zorv_deltas WHERE room_id = ?').run(roomId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  async listRooms(): Promise<string[]> {
+    const rows = this.db
+      .prepare('SELECT room_id FROM zorv_snapshots UNION SELECT room_id FROM zorv_deltas')
+      .all() as Array<{ room_id: string }>;
+    return rows.map((r) => r.room_id);
+  }
 }

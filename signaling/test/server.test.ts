@@ -1,3 +1,4 @@
+import jwt from 'jsonwebtoken';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -255,3 +256,276 @@ test('signaling server manages room join, peer leave, and membership consistency
     child.kill('SIGTERM');
   }
 });
+
+
+const TEST_AUTH_SECRET = 'signaling-test-secret';
+
+const authCases = [
+  { name: 'valid token', token: () => jwt.sign(
+    { roomId: 'room-1' }, TEST_AUTH_SECRET, { expiresIn: '5m' }
+  ), allowed: true },
+  { name: 'missing token', token: () => undefined, allowed: false },
+  { name: 'malformed token', token: () => 'invalid-token', allowed: false },
+  { name: 'invalid signature', token: () => jwt.sign(
+    { roomId: 'room-1' }, 'wrong-secret', { expiresIn: '5m' }
+  ), allowed: false },
+  { name: 'expired token', token: () => jwt.sign(
+    { roomId: 'room-1' }, TEST_AUTH_SECRET, { expiresIn: -60 }
+  ), allowed: false },
+  { name: 'wrong room', token: () => jwt.sign(
+    { roomId: 'room-2' }, TEST_AUTH_SECRET, { expiresIn: '5m' }
+  ), allowed: false },
+  { name: 'missing expiration', token: () => jwt.sign(
+    { roomId: 'room-1' }, TEST_AUTH_SECRET
+  ), allowed: false },
+];
+
+for (const authCase of authCases) {
+  test(`room authentication: ${authCase.name}`, { timeout: 10000 }, async (t) => {
+    const port = 20000 + Math.floor(Math.random() * 10000);
+    const child = spawn(process.execPath, [serverEntry], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        ALLOWED_ORIGINS: '',
+        AUTH_ENABLED: 'true',
+        AUTH_SECRET: TEST_AUTH_SECRET,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let ws: WebSocket | undefined;
+    t.after(() => {
+      ws?.terminate();
+      child.kill('SIGTERM');
+    });
+
+
+    try {
+      await waitForHealth(port);
+      ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      await waitForOpen(ws);
+
+      const message = JSON.stringify({
+        type: 'join-room',
+        roomId: 'room-1',
+        peerId: 'peer-a',
+        token: authCase.token(),
+      });
+
+      if (authCase.allowed) {
+        const reply = nextJsonMessage(ws);
+        ws.send(message);
+
+        assert.deepEqual(await reply, {
+          type: 'room-peers',
+          roomId: 'room-1',
+          peers: [],
+        });
+      } else {
+        const closed = new Promise<number>((resolveClose) => {
+          ws!.once('close', (code) => resolveClose(code));
+        });
+
+        ws.send(message);
+        assert.equal(await closed, 1008);
+      }
+    } finally {
+      ws?.terminate();
+      child.kill('SIGTERM');
+    }
+  });
+}
+
+test('authentication disabled allows joining without a token', { timeout: 10000 }, async () => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      ALLOWED_ORIGINS: '',
+      AUTH_ENABLED: 'false',
+      AUTH_SECRET: '',
+    },
+  });
+
+  let ws: WebSocket | undefined;
+
+  try {
+    await waitForHealth(port);
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(ws);
+
+    const reply = nextJsonMessage(ws);
+    ws.send(JSON.stringify({
+      type: 'join-room',
+      roomId: 'room-1',
+      peerId: 'peer-a',
+    }));
+
+    assert.deepEqual(await reply, {
+      type: 'room-peers',
+      roomId: 'room-1',
+      peers: [],
+    });
+  } finally {
+    ws?.terminate();
+    child.kill('SIGTERM');
+  }
+});
+
+test('authentication enabled without a secret fails startup', { timeout: 5000 }, async (t) => {
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      AUTH_ENABLED: 'true',
+      AUTH_SECRET: '',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+
+  t.after(() => { child.kill('SIGTERM'); });
+
+  let stderr = '';
+  child.stderr.on('data', (data) => {
+    stderr += data.toString();
+  });
+
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('close', resolve);
+      child.once('error', reject);
+    });
+
+    assert.equal(code, 1);
+    assert.match(stderr, /AUTH_SECRET is required/);
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('authenticated client cannot switch to an unauthorized room', { timeout: 10000 }, async (t) => {
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      ALLOWED_ORIGINS: '',
+      AUTH_ENABLED: 'true',
+      AUTH_SECRET: TEST_AUTH_SECRET,
+    },
+  });
+
+  let ws: WebSocket | undefined;
+  t.after(() => {
+    ws?.terminate();
+    child.kill('SIGTERM');
+  });
+
+
+  try {
+    await waitForHealth(port);
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await waitForOpen(ws);
+
+    const token = jwt.sign(
+      { roomId: 'room-1' },
+      TEST_AUTH_SECRET,
+      { expiresIn: '5m' }
+    );
+
+    const reply = nextJsonMessage(ws);
+
+    ws.send(JSON.stringify({
+      type: 'join-room',
+      roomId: 'room-1',
+      peerId: 'peer-a',
+      token,
+    }));
+
+    assert.deepEqual(await reply, {
+      type: 'room-peers',
+      roomId: 'room-1',
+      peers: [],
+    });
+
+    const closed = new Promise<number>((resolveClose) => {
+      ws!.once('close', (code) => resolveClose(code));
+    });
+
+    ws.send(JSON.stringify({
+      type: 'join-room',
+      roomId: 'room-2',
+      peerId: 'peer-a',
+      token,
+    }));
+
+    assert.equal(await closed, 1008);
+
+    const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+    const metrics = await response.text();
+
+    assert.match(metrics, /zorv_signaling_active_rooms 0\n/);
+    assert.match(metrics, /zorv_signaling_connected_peers 0\n/);
+  } finally {
+    ws?.terminate();
+    child.kill('SIGTERM');
+  }
+});
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  test(
+    `signaling server shuts down cleanly on ${signal} and closes active WebSocket clients with 1001`,
+    { skip: process.platform === 'win32' ? 'POSIX signals are not delivered on Windows' : false },
+    async () => {
+    const port = 20000 + Math.floor(Math.random() * 10000);
+    const child = spawn(process.execPath, [serverEntry], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      await waitForHealth(port);
+
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      await waitForOpen(ws);
+
+      const roomPeers = nextJsonMessage(ws);
+      ws.send(JSON.stringify({ type: 'join-room', roomId: 'room-shutdown', peerId: 'peer-1' }));
+      assert.deepEqual(await roomPeers, { type: 'room-peers', roomId: 'room-shutdown', peers: [] });
+
+      const closed = new Promise<{ code: number; reason: string }>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => rejectClose(new Error('Timed out waiting for WebSocket close')), 3000);
+        ws.once('close', (code, reason) => {
+          clearTimeout(timer);
+          resolveClose({ code, reason: reason.toString() });
+        });
+      });
+
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, rejectExit) => {
+        const timer = setTimeout(() => rejectExit(new Error('Timed out waiting for server exit')), 3000);
+        child.once('exit', (code, exitSignal) => {
+          clearTimeout(timer);
+          resolveExit({ code, signal: exitSignal });
+        });
+      });
+
+      child.kill(signal);
+
+      const closeResult = await closed;
+      assert.equal(closeResult.code, 1001);
+      assert.equal(closeResult.reason, 'Server shutting down');
+
+      const exitResult = await exited;
+      assert.equal(exitResult.code, 0);
+      assert.equal(exitResult.signal, null);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  });
+}

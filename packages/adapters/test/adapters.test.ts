@@ -4,9 +4,41 @@ import {
   PostgresPersistenceAdapter,
   RedisPersistenceAdapter,
   SqlitePersistenceAdapter,
+  type PersistenceAdapter,
   type PostgresClientLike,
   type RedisClientLike,
 } from '../dist/index.js';
+
+async function checkRoomManagement(adapter: PersistenceAdapter) {
+  const data = new Uint8Array([1, 2]);
+  const sortedRooms = async () => (await adapter.listRooms()).sort();
+
+  for (const room of await adapter.listRooms()) {
+    await adapter.deleteRoom(room);
+  }
+  assert.deepEqual(await adapter.listRooms(), []);
+
+  await adapter.saveSnapshot('only-snapshot', data);
+  await adapter.appendDelta('only:deltas', data);
+  await adapter.appendDelta('only:deltas', data);
+  await adapter.saveSnapshot('both', data);
+  await adapter.appendDelta('both', data);
+  assert.deepEqual(await sortedRooms(), ['both', 'only-snapshot', 'only:deltas']);
+
+  await adapter.deleteRoom('unknown');
+  assert.deepEqual(await sortedRooms(), ['both', 'only-snapshot', 'only:deltas']);
+
+  await adapter.deleteRoom('both');
+  assert.equal(await adapter.loadSnapshot('both'), null);
+  assert.deepEqual(await adapter.getDeltasSince('both'), []);
+  assert.deepEqual(await sortedRooms(), ['only-snapshot', 'only:deltas']);
+  assert.deepEqual(await adapter.loadSnapshot('only-snapshot'), data);
+  assert.deepEqual(await adapter.getDeltasSince('only:deltas'), [data, data]);
+
+  const seq = await adapter.appendDelta('both', data);
+  assert.deepEqual(await adapter.getDeltasSince('both', seq - 1), [data]);
+  assert.deepEqual(await sortedRooms(), ['both', 'only-snapshot', 'only:deltas']);
+}
 
 test('SqlitePersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and saveSnapshot', async () => {
   const { DatabaseSync } = await import('node:sqlite');
@@ -33,6 +65,8 @@ test('SqlitePersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and sa
   await adapter.saveSnapshot('room-a', snap);
   assert.deepEqual(await adapter.loadSnapshot('room-a'), snap);
   assert.equal((await adapter.getDeltasSince('room-a', 0)).length, 0);
+
+  await checkRoomManagement(adapter);
 });
 
 test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => {
@@ -64,9 +98,24 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
       const end = stop < 0 ? arr.length + stop + 1 : stop + 1;
       return arr.slice(start, end);
     },
+    // Two keys per page, and each page repeats the last key of the one before, as SCAN may do.
+    async scan(cursor, _match, pattern) {
+      const source = pattern.replace(/\\(.)|\*|[.+^${}()|]/g, (token, escaped) =>
+        token === '*' ? '.*' : `\\${escaped ?? token}`,
+      );
+      const regex = new RegExp(`^${source}$`);
+      const keys = [...kv.keys(), ...lists.keys()];
+      const start = Number(cursor);
+      const next = start + 2 < keys.length ? String(start + 2) : '0';
+      const page = keys.slice(Math.max(0, start - 1), start + 2);
+      return [next, page.filter((key) => regex.test(key))];
+    },
   };
 
   const adapter = new RedisPersistenceAdapter(mockRedis);
+  assert.equal(await adapter.ping(), true);
+  assert.equal(kv.size, 0);
+  assert.equal(lists.size, 0);
   assert.equal(await adapter.loadSnapshot('r1'), null);
 
   const d1 = new Uint8Array([10, 20]);
@@ -89,6 +138,24 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
 
   await adapter.saveSnapshot('r1', new Uint8Array(0));
   assert.deepEqual(await adapter.loadSnapshot('r1'), new Uint8Array(0));
+
+  await checkRoomManagement(adapter);
+
+  const roomsBefore = (await adapter.listRooms()).sort();
+  const globPrefix = new RedisPersistenceAdapter(mockRedis, 'app[1]*');
+  const similarPrefix = new RedisPersistenceAdapter(mockRedis, 'app1');
+  await globPrefix.appendDelta('mine', d1);
+  await similarPrefix.appendDelta('theirs', d1);
+  assert.deepEqual(await globPrefix.listRooms(), ['mine']);
+  assert.deepEqual(await similarPrefix.listRooms(), ['theirs']);
+  assert.deepEqual((await adapter.listRooms()).sort(), roomsBefore);
+
+  const withoutScan = new RedisPersistenceAdapter({ ...mockRedis, scan: undefined });
+  await assert.rejects(withoutScan.listRooms(), /scan support/);
+
+  await globPrefix.saveSnapshot('mine', snap);
+  await globPrefix.deleteRoom('mine');
+  assert.deepEqual([...kv.keys(), ...lists.keys()].filter((k) => k.startsWith('app[1]*')), []);
 });
 
 test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and saveSnapshot (mocked)', async () => {
@@ -121,6 +188,16 @@ test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and 
           }
         }
         return { rows: [] as T[] };
+      }
+      if (normalized.startsWith('WITH deleted_deltas AS (DELETE FROM zorv_deltas WHERE room_id = $1)')) {
+        const roomId = params[0] as string;
+        snapshots.delete(roomId);
+        deltas.splice(0, deltas.length, ...deltas.filter((d) => d.roomId !== roomId));
+        return { rows: [] as T[] };
+      }
+      if (normalized.startsWith('SELECT room_id FROM zorv_snapshots UNION')) {
+        const rooms = new Set([...snapshots.keys(), ...deltas.map((d) => d.roomId)]);
+        return { rows: [...rooms].map((room_id) => ({ room_id })) as T[] };
       }
       if (normalized.startsWith('INSERT INTO zorv_deltas')) {
         const seq = nextSeq++;
@@ -163,4 +240,36 @@ test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and 
   await adapter.saveSnapshot('room-pg', snap);
   assert.deepEqual(await adapter.loadSnapshot('room-pg'), snap);
   assert.deepEqual(await adapter.getDeltasSince('room-pg', 0), []);
+
+  await checkRoomManagement(adapter);
+});
+
+test('Redis ping uses the native command when available and handles disconnects', async () => {
+  const client = {
+    async ping() { return 'PONG'; },
+    async get() { throw new Error('unexpected read'); },
+    async set() {},
+    async del() {},
+    async rpush() { return 0; },
+    async lrange() { return []; },
+  };
+  const adapter = new RedisPersistenceAdapter(client);
+  assert.equal(await adapter.ping(), true);
+  client.ping = async () => { throw new Error('disconnected'); };
+  assert.equal(await adapter.ping(), false);
+});
+
+test('Postgres ping checks connectivity without initializing tables', async () => {
+  const queries: string[] = [];
+  const client: PostgresClientLike = {
+    async query(sql) {
+      queries.push(sql);
+      return { rows: [] };
+    },
+  };
+  const adapter = new PostgresPersistenceAdapter(client);
+  assert.equal(await adapter.ping(), true);
+  assert.deepEqual(queries, ['SELECT 1']);
+  client.query = async () => { throw new Error('disconnected'); };
+  assert.equal(await adapter.ping(), false);
 });
