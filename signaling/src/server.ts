@@ -1,3 +1,4 @@
+import jwt from 'jsonwebtoken';
 import { createServer, type IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -14,6 +15,7 @@ interface JoinRoomMessage {
   type: 'join-room';
   roomId: string;
   peerId: string;
+  token?: string;
 }
 
 interface SignalMessage {
@@ -24,6 +26,13 @@ interface SignalMessage {
 }
 
 type InboundMessage = JoinRoomMessage | SignalMessage;
+
+const AUTH_ENABLED = process.env.AUTH_ENABLED === 'true';
+const AUTH_SECRET = process.env.AUTH_SECRET;
+
+if (AUTH_ENABLED && !AUTH_SECRET?.trim()) {
+  throw new Error('AUTH_SECRET is required when AUTH_ENABLED is true');
+}
 
 const PORT = Number.parseInt(process.env.PORT ?? '8080', 10) || 8080;
 const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -170,7 +179,42 @@ function leaveCurrentRoom(ws: ClientSocket): void {
   ws.peerId = undefined;
 }
 
+function isAuthorizedForRoom(msg: JoinRoomMessage): boolean {
+  if (!AUTH_ENABLED) {
+    return true;
+  }
+
+  if (typeof msg.token !== 'string' || !msg.token || !AUTH_SECRET) {
+    return false;
+  }
+
+  try {
+    const payload = jwt.verify(msg.token, AUTH_SECRET, {
+      algorithms: ['HS256'],
+    });
+
+    return (
+      typeof payload === 'object' &&
+      payload !== null &&
+      typeof payload.exp === 'number' &&
+      payload.roomId === msg.roomId
+    );
+  } catch {
+    return false;
+  }
+}
+
 function handleJoinRoom(ws: ClientSocket, msg: JoinRoomMessage): void {
+  if (ws.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  if (!isAuthorizedForRoom(msg)) {
+    leaveCurrentRoom(ws);
+    ws.close(1008, 'Unauthorized room access');
+    return;
+  }
+
   if (!isValidId(msg.roomId) || !isValidId(msg.peerId)) {
     return;
   }
@@ -374,8 +418,10 @@ function gracefulShutdown(): void {
   clearInterval(heartbeat);
 
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+    if (client.readyState === WebSocket.OPEN) {
       client.close(1001, 'Server shutting down');
+    } else if (client.readyState === WebSocket.CONNECTING) {
+      client.terminate();
     }
   }
 
@@ -383,6 +429,7 @@ function gracefulShutdown(): void {
     server.close(() => {
       process.exit(0);
     });
+    server.closeIdleConnections?.();
   });
 
   setTimeout(() => {

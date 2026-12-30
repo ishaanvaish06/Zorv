@@ -285,3 +285,55 @@ test('WebRTC delta-sync: state vector on open, drop, offline edits, reconnect co
     await contextB.close();
   }
 });
+
+test('offline peer edits and reconnects to converge with active connected peer', async ({
+  context,
+}) => {
+  const activePeer = await context.newPage();
+  await activePeer.goto('/');
+  const activeEditor = activePeer.locator('.cm-content');
+  await expect(activeEditor).toBeVisible();
+  await expect(activePeer).toHaveURL(/\?room=studio-[0-9a-f]+#key=.+/);
+  const roomUrl = activePeer.url();
+
+  const offlinePeer = await context.newPage();
+  await offlinePeer.goto(roomUrl);
+  const offlineEditor = offlinePeer.locator('.cm-content');
+  await expect(offlineEditor).toBeVisible();
+
+  await expect(activePeer.locator('.peer-count')).toContainText('1 peer');
+  await expect(offlinePeer.locator('.peer-count')).toContainText('1 peer');
+
+  // Seed shared initial text before disconnect
+  await activeEditor.click();
+  await activePeer.keyboard.type('Shared:');
+  await expect.poll(() => getDocText(offlinePeer)).toBe('Shared:');
+
+  // Take one peer offline and perform concurrent local edits on both peers
+  await offlinePeer.getByRole('button', { name: 'Simulate Offline' }).click();
+  await expect(offlinePeer.getByRole('button', { name: 'Go Online' })).toBeVisible();
+
+  await offlineEditor.click();
+  await offlinePeer.keyboard.press('End');
+  await offlinePeer.keyboard.type(' offline-edit');
+
+  await activeEditor.click();
+  await activePeer.keyboard.press('End');
+  await activePeer.keyboard.type(' online-edit');
+
+  await expect.poll(() => getDocText(offlinePeer)).toBe('Shared: offline-edit');
+  await expect.poll(() => getDocText(activePeer)).toBe('Shared: online-edit');
+
+  // Reconnect and verify full bidirectional convergence
+  await offlinePeer.getByRole('button', { name: 'Go Online' }).click();
+  await expect(offlinePeer.locator('.peer-count')).toContainText('1 peer', { timeout: 10_000 });
+  await expect.poll(() => getDocText(activePeer), { timeout: 10_000 }).toContain('offline-edit');
+  await expect.poll(() => getDocText(activePeer), { timeout: 10_000 }).toContain('online-edit');
+  await expect.poll(() => getDocText(offlinePeer), { timeout: 10_000 }).toContain('offline-edit');
+  await expect.poll(() => getDocText(offlinePeer), { timeout: 10_000 }).toContain('online-edit');
+
+  const finalText = await getDocText(activePeer);
+  expect(await getDocText(offlinePeer)).toBe(finalText);
+  await expect(activePeer.locator('[role="alert"]')).toHaveCount(0);
+  await expect(offlinePeer.locator('[role="alert"]')).toHaveCount(0);
+});
