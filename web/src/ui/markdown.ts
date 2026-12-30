@@ -2,6 +2,8 @@ export type InlineNode =
   | { type: 'text'; text: string }
   | { type: 'break' }
   | { type: 'code'; text: string }
+  | { type: 'del'; text: string }
+  | { type: 'task'; checked: boolean }
   | { type: 'strong'; text: string }
   | { type: 'em'; text: string }
   | { type: 'link'; text: string; href: string };
@@ -9,7 +11,7 @@ export type InlineNode =
 export type Block =
   | { type: 'code'; text: string }
   | { type: 'hr' }
-  | { type: 'heading'; level: 1 | 2 | 3 | 4; content: InlineNode[] }
+  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; content: InlineNode[] }
   | { type: 'blockquote'; content: InlineNode[] }
   | { type: 'ul'; items: InlineNode[][] }
   | { type: 'ol'; items: InlineNode[][] }
@@ -22,7 +24,7 @@ function isSafeUrl(url: string): boolean {
 
 function parseInline(text: string): InlineNode[] {
   const nodes: InlineNode[] = [];
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
+  const tokenRegex = /(~~[^~]+~~|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -33,6 +35,8 @@ function parseInline(text: string): InlineNode[] {
     const token = match[0];
     if (token.startsWith('`')) {
       nodes.push({ type: 'code', text: token.slice(1, -1) });
+    } else if (token.startsWith('~~')) {
+      nodes.push({ type: 'del', text: token.slice(2, -2) });
     } else if (token.startsWith('**')) {
       nodes.push({ type: 'strong', text: token.slice(2, -2) });
     } else if (token.startsWith('*')) {
@@ -88,9 +92,9 @@ export function parseMarkdown(text: string): Block[] {
       continue;
     }
 
-    const headingMatch = /^(#{1,4})\s+(.*)$/.exec(line);
+    const headingMatch = /^(#{1,6})\s+(.*)$/.exec(line);
     if (headingMatch) {
-      const level = headingMatch[1].length as 1 | 2 | 3 | 4;
+      const level = headingMatch[1].length as 1 | 2 | 3 | 4 | 5 | 6;
       blocks.push({ type: 'heading', level, content: parseInline(headingMatch[2]) });
       i += 1;
       continue;
@@ -124,7 +128,11 @@ export function parseMarkdown(text: string): Block[] {
     if (/^[-*]\s+/.test(line)) {
       const items: InlineNode[][] = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-        items.push(parseInline(lines[i].replace(/^[-*]\s+/, '')));
+        const item = lines[i].replace(/^[-*]\s+/, '');
+        const task = /^\[([ xX])\](?=\s|$)/.exec(item);
+        items.push(task
+          ? [{ type: 'task', checked: task[1] !== ' ' }, ...parseInline(item.slice(3))]
+          : parseInline(item));
         i += 1;
       }
       blocks.push({ type: 'ul', items });
@@ -148,7 +156,7 @@ export function parseMarkdown(text: string): Block[] {
       i < lines.length &&
       lines[i].trim() !== '' &&
       !lines[i].startsWith('```') &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
       !isBlockquoteLine(lines[i]) &&
       !/^[-*]\s+/.test(lines[i]) &&
       !/^\d+\.\s+/.test(lines[i]) &&

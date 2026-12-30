@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsc src/net/crypto.ts src/net/transport.ts src/worker/persistence.ts src/ui/statusBar.ts src/ui/theme.ts src/ui/exportMenu.ts src/ui/markdown.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM --skipLibCheck && node --test test/crypto.test.mjs test/transport.test.mjs test/persistence.test.mjs test/statusBar.test.mjs test/theme.test.mjs test/exportMenu.test.mjs test/markdown.test.mjs && node -e \"require('node:fs').rmSync('.test-dist', { recursive: true, force: true })\"",
+    "test": "tsc src/net/crypto.ts src/net/transport.ts src/worker/persistence.ts src/ui/MarkdownPreview.tsx --jsx react-jsx src/ui/statusBar.ts src/ui/theme.ts src/ui/exportMenu.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM --skipLibCheck && node --test test/crypto.test.mjs test/transport.test.mjs test/persistence.test.mjs test/markdown.test.mjs test/markdownPreview.test.mjs test/latestWins.test.mjs test/statusBar.test.mjs test/theme.test.mjs test/exportMenu.test.mjs && node -e \"require('node:fs').rmSync('.test-dist', { recursive: true, force: true })\"",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
