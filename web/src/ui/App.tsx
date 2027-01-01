@@ -8,6 +8,7 @@ import { InspectorPanel } from './InspectorPanel';
 import { MarkdownPreview } from './MarkdownPreview';
 import { getCurrentTheme, saveTheme, type Theme } from './theme';
 import { getNextMenuItemIndex } from './exportMenu';
+import { KeyboardShortcutsModal } from './KeyboardShortcutsModal';
 
 const PEER_COLORS = [
   '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#ff7b72', '#39d353',
@@ -188,10 +189,12 @@ export function App() {
   const [previewText, setPreviewText] = useState('');
   const [showPreview, setShowPreview] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [copied, setCopied] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const exportButtonRef = useRef<HTMLButtonElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const shortcutsButtonRef = useRef<HTMLButtonElement | null>(null);
   const [theme, setTheme] = useState<Theme>(getCurrentTheme);
 
   const [transportMode, setTransportMode] = useState<TransportMode>(initialTransport.mode);
@@ -650,6 +653,21 @@ export function App() {
     }
   }, []);
 
+  const closeShortcuts = useCallback(() => {
+    setShowShortcuts(false);
+    shortcutsButtonRef.current?.focus();
+  }, []);
+
+  const openShortcuts = useCallback(() => {
+    const menuEl = exportMenuRef.current;
+
+    if (menuEl?.matches(':popover-open')) {
+      menuEl.hidePopover();
+    }
+
+    setShowShortcuts(true);
+  }, []);
+
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -715,6 +733,36 @@ export function App() {
   const remotePeers = useMemo(() => Object.values(remoteCursorsMap), [remoteCursorsMap]);
 
   useEffect(() => {
+    const handleShortcutsKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== '?' ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        showShortcuts
+      ) {
+        return;
+      }
+
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.matches('input, textarea, select') ||
+          target.closest('.cm-editor'))
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      openShortcuts();
+    };
+
+    document.addEventListener('keydown', handleShortcutsKeyDown);
+    return () => document.removeEventListener('keydown', handleShortcutsKeyDown);
+  }, [showShortcuts, openShortcuts]);
+
+  useEffect(() => {
     const menuEl = exportMenuRef.current;
     if (!menuEl) {
       return;
@@ -725,7 +773,7 @@ export function App() {
       if (nextOpen) {
         const firstItem = menuEl.querySelector<HTMLButtonElement>('[role="menuitem"]');
         firstItem?.focus();
-      } else if (menuEl.contains(document.activeElement)) {
+      } else if (menuEl.contains(document.activeElement) && !showShortcuts) {
         exportButtonRef.current?.focus();
       }
     };
@@ -733,7 +781,7 @@ export function App() {
     return () => {
       menuEl.removeEventListener('toggle', handleToggle);
     };
-  }, []);
+  }, [showShortcuts]);
 
   const handleExportButtonKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
@@ -831,7 +879,7 @@ export function App() {
                       aria-label={`Delete ${id}`}
                       onClick={() => void deleteDocument(id)}
                     >
-                      ×
+                      &times;
                     </button>
                   </li>
                 ))}
@@ -855,7 +903,7 @@ export function App() {
               popoverTarget="export-menu"
               onKeyDown={handleExportButtonKeyDown}
             >
-              Export ▾
+              Export &#9662;
             </button>
             <div
               id="export-menu"
@@ -889,6 +937,16 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          <button
+            ref={shortcutsButtonRef}
+            type="button"
+            className="btn"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+            onClick={openShortcuts}
+          >
+            Shortcuts
+          </button>
           <button
             type="button"
             className="btn"
@@ -940,6 +998,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {showShortcuts && <KeyboardShortcutsModal onClose={closeShortcuts} />}
 
       {(persistenceWarning || storageWarning) && <div role="alert">{persistenceWarning || storageWarning}</div>}
 

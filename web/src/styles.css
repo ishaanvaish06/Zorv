@@ -718,3 +718,102 @@ input[type='range'] {
     transform: translateY(0);
   }
 }
+/* Keyboard shortcuts modal */
+.shortcuts-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgb(0 0 0 / 55%);
+}
+
+.shortcuts-modal {
+  width: min(100%, 520px);
+  max-height: min(85vh, 620px);
+  overflow-y: auto;
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  box-shadow: 0 20px 60px rgb(0 0 0 / 30%);
+}
+
+.shortcuts-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.shortcuts-header h2 {
+  margin: 0;
+  color: var(--text-heading);
+  font-size: 1.2rem;
+}
+
+.shortcuts-header p {
+  margin: 0.4rem 0 0;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}
+
+.shortcuts-section {
+  margin-top: 1.25rem;
+}
+
+.shortcuts-section h3 {
+  margin: 0 0 0.6rem;
+  color: var(--text-heading);
+  font-size: 0.95rem;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.88rem;
+}
+
+.shortcut-row > span:first-child {
+  flex: 1 1 150px;
+}
+
+.shortcut-alt,
+.shortcuts-hint {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.shortcuts-modal kbd {
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.8rem;
+}
+
+.shortcut-toolbar {
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+}
+
+.shortcuts-hint {
+  margin: 1.25rem 0 0;
+  line-height: 1.6;
+}
+
+@media (max-width: 480px) {
+  .shortcuts-modal {
+    padding: 1rem;
+  }
+}
