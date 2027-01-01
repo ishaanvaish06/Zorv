@@ -8,11 +8,13 @@ export function formatPosition(state: EditorState): string {
 }
 
 export function formatCounts(text: string): string {
-  // Skip standalone Markdown markers such as "#", "-", "1." and "[x]".
-  const words = text
-    .split(/\s+/)
-    .filter((part) => /[\p{L}\p{N}]/u.test(part))
-    .filter((part) => !/^\d+[.)]$/.test(part) && !/^\[[ xX]\]$/.test(part)).length;
+  // Strip list markers only at line starts so prose like "2024." stays a word.
+  const listMarker = /^\s*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?/;
+  let words = 0;
+  for (const line of text.split('\n')) {
+    const content = line.replace(listMarker, '');
+    words += content.split(/\s+/).filter((part) => /[\p{L}\p{N}]/u.test(part)).length;
+  }
   // Spreading counts an emoji such as "👋" once; text.length would count it twice.
   return `Words: ${words}, Characters: ${[...text].length}`;
 }

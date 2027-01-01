@@ -22,6 +22,7 @@ test('an emoji is one character and not a word', () => {
 
 test('ordered-list markers and task checkboxes are not words', () => {
   assert.equal(formatCounts('1. [x] done\n2) two'), 'Words: 2, Characters: 18');
+  assert.equal(formatCounts('Released in 2024.'), 'Words: 3, Characters: 17');
 });
 
 test('status bar displays counts and updates them live on document edits', (t) => {
