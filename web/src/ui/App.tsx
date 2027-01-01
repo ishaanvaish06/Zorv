@@ -658,6 +658,16 @@ export function App() {
     shortcutsButtonRef.current?.focus();
   }, []);
 
+  const openShortcuts = useCallback(() => {
+    const menuEl = exportMenuRef.current;
+
+    if (menuEl?.matches(':popover-open')) {
+      menuEl.hidePopover();
+    }
+
+    setShowShortcuts(true);
+  }, []);
+
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -745,12 +755,12 @@ export function App() {
       }
 
       event.preventDefault();
-      setShowShortcuts(true);
+      openShortcuts();
     };
 
     document.addEventListener('keydown', handleShortcutsKeyDown);
     return () => document.removeEventListener('keydown', handleShortcutsKeyDown);
-  }, [showShortcuts]);
+  }, [showShortcuts, openShortcuts]);
 
   useEffect(() => {
     const menuEl = exportMenuRef.current;
@@ -763,7 +773,7 @@ export function App() {
       if (nextOpen) {
         const firstItem = menuEl.querySelector<HTMLButtonElement>('[role="menuitem"]');
         firstItem?.focus();
-      } else if (menuEl.contains(document.activeElement)) {
+      } else if (menuEl.contains(document.activeElement) && !showShortcuts) {
         exportButtonRef.current?.focus();
       }
     };
@@ -771,7 +781,7 @@ export function App() {
     return () => {
       menuEl.removeEventListener('toggle', handleToggle);
     };
-  }, []);
+  }, [showShortcuts]);
 
   const handleExportButtonKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
@@ -933,7 +943,7 @@ export function App() {
             className="btn"
             aria-label="Keyboard shortcuts"
             title="Keyboard shortcuts (?)"
-            onClick={() => setShowShortcuts(true)}
+            onClick={openShortcuts}
           >
             Shortcuts
           </button>
