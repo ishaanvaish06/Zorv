@@ -1,4 +1,4 @@
-# Zorv (CRDT STUDIO)
+# Zorv (CRDT - STUDIO)
 
 Local-first peer-to-peer collaborative code and Markdown studio built on a custom C++20 YATA/Fugue-inspired CRDT engine compiled to WebAssembly.
 
