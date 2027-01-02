@@ -10,12 +10,43 @@ export interface LocalTextChange {
 
 export interface RemotePeerCursor {
   peerId: string;
+  name?: string;
   cursor: number;
   /** Selection anchor in document UTF-16 offsets. Defaults to cursor. */
   anchor?: number;
   /** Selection head in document UTF-16 offsets. Defaults to cursor. */
   head?: number;
   color: string;
+}
+
+export interface RelativePeerSelection<Position> {
+  peerId: string;
+  name?: string;
+  color: string;
+  anchor?: Position;
+  head: Position;
+}
+
+/** Resolve against the current CRDT snapshot before publishing an awareness update.
+ * The binding supplies UTF-16 offsets, or null for an unavailable position.
+ */
+export function resolveRemoteCursors<Position>(
+  peers: readonly RelativePeerSelection<Position>[],
+  resolve: (position: Position) => number | null,
+): RemotePeerCursor[] {
+  const cursors: RemotePeerCursor[] = [];
+  for (const peer of peers) {
+    const head = resolve(peer.head);
+    if (head === null || !Number.isSafeInteger(head) || head < 0) continue;
+    const anchor = peer.anchor === undefined ? head : resolve(peer.anchor);
+    cursors.push({
+      ...peer,
+      cursor: head,
+      head,
+      anchor: anchor !== null && Number.isSafeInteger(anchor) && anchor >= 0 ? anchor : head,
+    });
+  }
+  return cursors;
 }
 
 export interface ZorvCollabDoc {
@@ -26,6 +57,14 @@ export interface ZorvAwareness {
   setLocalCursor?: (offset: number) => void;
   setLocalSelection?: (anchor: number, head: number) => void;
   subscribe?: (listener: (peers: RemotePeerCursor[]) => void) => () => void;
+}
+
+/** Adapt a relative-position feed to ZorvAwareness.subscribe without publishing local edits. */
+export function relativeCursorSubscription<Position>(
+  subscribe: (listener: (peers: readonly RelativePeerSelection<Position>[]) => void) => () => void,
+  resolve: (position: Position) => number | null,
+): NonNullable<ZorvAwareness['subscribe']> {
+  return (listener) => subscribe((peers) => listener(resolveRemoteCursors(peers, resolve)));
 }
 
 export interface ZorvCollabOptions {
@@ -49,6 +88,7 @@ class RemoteCursorWidget extends WidgetType {
   eq(other: RemoteCursorWidget): boolean {
     return (
       other.peer.peerId === this.peer.peerId &&
+      other.peer.name === this.peer.name &&
       other.peer.cursor === this.peer.cursor &&
       other.peer.anchor === this.peer.anchor &&
       other.peer.head === this.peer.head &&
@@ -69,7 +109,10 @@ class RemoteCursorWidget extends WidgetType {
       label.classList.add('cm-remote-cursor-label-below');
     }
 
-    label.textContent = this.peer.peerId.slice(0, 8);
+    const trimmedName = typeof this.peer.name === 'string' ? this.peer.name.trim() : '';
+    label.textContent = trimmedName
+      ? Array.from(trimmedName).slice(0, 32).join('')
+      : this.peer.peerId.slice(0, 8);
     wrapper.appendChild(label);
 
     return wrapper;

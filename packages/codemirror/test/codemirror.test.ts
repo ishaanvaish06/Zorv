@@ -2,8 +2,11 @@ import { selectionPublisher } from '../dist/selection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorState, Transaction } from '@codemirror/state';
+import type { EditorView, WidgetType } from '@codemirror/view';
 import {
   computeMinimalDiff,
+  relativeCursorSubscription,
+  resolveRemoteCursors,
   remoteCursorsField,
   remoteSyncAnnotation,
   setRemoteCursorsEffect,
@@ -185,4 +188,88 @@ test('destroying one editor cancels only its own pending selection', (t) => {
   a.destroy();
   t.mock.timers.tick(10);
   assert.deepEqual(sent, [2]);
+});
+
+test('relative selections resolve against the latest snapshot without changing editor text', () => {
+  const positions = new Map([['a', 2], ['b', 4]]);
+  const resolve = (id: string) => positions.get(id) ?? null;
+  const peer = { peerId: 'p', name: 'Alex', color: '#336699', head: 'a', anchor: 'b' };
+  const peers = resolveRemoteCursors([peer], resolve);
+  assert.deepEqual(peers, [{ ...peer, cursor: 2, head: 2, anchor: 4 }]);
+  const state = EditorState.create({ doc: '😀ab', extensions: remoteCursorsField });
+  const tr = state.update({ effects: setRemoteCursorsEffect.of(peers) });
+  assert.equal(tr.docChanged, false);
+  assert.equal(tr.state.field(remoteCursorsField).size, 2);
+  positions.delete('b');
+  positions.set('a', 0);
+  assert.deepEqual(resolveRemoteCursors([peer], resolve), [{ ...peer, cursor: 0, head: 0, anchor: 0 }]);
+  positions.delete('a');
+  assert.deepEqual(resolveRemoteCursors([peer], resolve), []);
+});
+
+test('relative awareness updates clear missing peers and preserve subscription cleanup', () => {
+  let send: ((peers: { peerId: string; color: string; head: string }[]) => void) | undefined;
+  const subscribe = relativeCursorSubscription<string>((listener) => {
+    send = listener;
+    return () => { send = undefined; };
+  }, (id) => id === 'known' ? 2 : null);
+  let state = EditorState.create({ doc: '😀a', extensions: remoteCursorsField });
+  const stop = subscribe((peers) => {
+    const tr = state.update({ effects: setRemoteCursorsEffect.of(peers) });
+    assert.equal(tr.docChanged, false);
+    assert.equal(tr.selection, undefined);
+    state = tr.state;
+  });
+  const peer = { peerId: 'p', color: '#123', head: 'known' };
+  send!([peer]);
+  assert.equal(state.field(remoteCursorsField).size, 1);
+  send!([{ ...peer, head: 'missing' }]);
+  assert.equal(state.field(remoteCursorsField).size, 0);
+  stop();
+  assert.equal(send, undefined);
+});
+
+test('invalid resolved offsets never create a cursor at the start of the document', () => {
+  const peers = [NaN, Infinity, -1, 1.5].map(head => ({ peerId: 'p', color: '#fff', head }));
+  assert.deepEqual(resolveRemoteCursors(peers, value => value), []);
+});
+
+test('remote cursor badge truncates peer names by code point without splitting surrogate pairs', () => {
+  const originalDocument = globalThis.document;
+  const createNode = () => {
+    const classes = new Set<string>();
+    return {
+      className: '',
+      textContent: '',
+      children: [] as unknown[],
+      style: { setProperty: () => {} },
+      classList: { add: (name: string) => { classes.add(name); } },
+      appendChild(child: unknown) { this.children.push(child); return child; },
+    };
+  };
+  globalThis.document = { createElement: () => createNode() } as unknown as Document;
+  try {
+    const renderLabel = (name: string | undefined, peerId = 'peer-fallback-id') => {
+      const state = EditorState.create({
+        doc: 'hello',
+        extensions: remoteCursorsField,
+      }).update({
+        effects: setRemoteCursorsEffect.of([{ peerId, name, cursor: 1, color: '#336699' }]),
+      }).state;
+      let widget: WidgetType | undefined;
+      state.field(remoteCursorsField).between(0, 5, (_from, _to, value) => {
+        widget = (value.spec as { widget?: WidgetType }).widget;
+      });
+      assert.ok(widget);
+      const dom = widget.toDOM({} as EditorView) as unknown as { children: Array<{ textContent: string }> };
+      return dom.children[0].textContent;
+    };
+
+    const emojiAtBoundary = `${'a'.repeat(31)}😀`;
+    assert.equal(renderLabel(emojiAtBoundary), emojiAtBoundary);
+    assert.equal(renderLabel(`  ${emojiAtBoundary}ignored  `), emojiAtBoundary);
+    assert.equal(renderLabel('   ', 'peer-123456789'), 'peer-123');
+  } finally {
+    globalThis.document = originalDocument;
+  }
 });
