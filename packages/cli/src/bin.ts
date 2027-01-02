@@ -2,6 +2,7 @@
 import { webcrypto } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, watch, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ZorvDoc } from '@zorv/core';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -125,34 +126,54 @@ function encodeFrame(tag: number, payload: Uint8Array): Uint8Array {
 
 type OutputFormat = 'text' | 'json';
 
-const HELP_TEXT = `Usage:
-  zorv <file> [options]
-  zorv export <share-url|ws-url> --out <file> [options]
+const USAGE_LINE =
+  'Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--no-color] [--read-only] [--format text|json]';
 
-Commands:
-  export    Export the current document state from an active room
+function getPackageVersion(): string {
+  const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
+  return pkg.version ?? '0.0.0';
+}
 
-Options:
-  --url <web-url>         Base URL of the Zorv web app (default: http://localhost:5173)
-  --host <addr>           Interface address to bind (default: 127.0.0.1)
-  --port <num>            WebSocket port to bind (default: 8080)
-  --relay <wss-url>       External WebSocket relay URL to embed in the share link
-  --no-color              Disable ANSI colors in terminal output
-  --read-only             Receive remote updates without broadcasting local edits
-  --format <text|json>    Output format (default: text)
-  -h, --help              Show this help message
-
-Export options:
-  -o, --out <file>        Output file path (required)
-  --key <base64url-key>   Decryption key (read from share URL hash when omitted)
-  --timeout <ms>          Timeout in milliseconds (default: 5000)
-  --format <text|json>    Output format (default: text)
-
-Examples:
-  zorv notes.md
-  zorv notes.md --port 8080 --read-only --format json
-  zorv notes.md --relay wss://relay.example.com
-  zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md`;
+function formatHelpText(): string {
+  return [
+    `zorv v${getPackageVersion()} — Zero-database local file P2P E2EE live sync`,
+    '',
+    'Usage: zorv <file> [options]',
+    '       zorv export <share-url|ws-url> --out <file> [options]',
+    '       zorv [--help | -h] [--version | -v]',
+    '',
+    'Commands:',
+    '  export    Export the current document state from an active room',
+    '',
+    'Arguments:',
+    '  <file>                  Local file to share and sync (created if missing)',
+    '',
+    'Options:',
+    '  --url <web-url>         Base URL of the Zorv web app (default: http://localhost:5173)',
+    '  --host <addr>           Interface address to bind (default: 127.0.0.1)',
+    '  --port <num>            WebSocket port to bind, 0-65535 (default: 8080)',
+    '  --relay <wss-url>       External WebSocket relay URL to embed in the share link',
+    '  --no-color              Disable ANSI colors in terminal output',
+    '  --read-only             Receive remote updates without broadcasting local edits',
+    '  --format <text|json>    Output format (default: text)',
+    '  -h, --help              Show this help message and exit',
+    '  -v, --version           Show package version and exit',
+    '',
+    'Export options:',
+    '  -o, --out <file>        Output file path (required)',
+    '  --key <base64url-key>   Decryption key (read from share URL hash when omitted)',
+    '  --timeout <ms>          Timeout in milliseconds (default: 5000)',
+    '  --format <text|json>    Output format (default: text)',
+    '',
+    'Examples:',
+    '  zorv README.md',
+    '  zorv notes.md --port 9000',
+    '  zorv notes.md --host 0.0.0.0 --port 8080 --read-only --format json',
+    '  zorv notes.md --url https://zorv.example.com --relay wss://relay.example.com',
+    '  zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md',
+  ].join('\n');
+}
 
 const EXPORT_HELP_TEXT = `Usage:
   zorv export <share-url|ws-url> --out <file> [options]
@@ -162,14 +183,52 @@ Options:
   --key <base64url-key>   Decryption key (read from share URL hash when omitted)
   --timeout <ms>          Timeout in milliseconds (default: 5000)
   --format <text|json>    Output format (default: text)
-  -h, --help              Show this help message
+  -h, --help              Show this help message and exit
+  -v, --version           Show package version and exit
 
 Examples:
   zorv export "http://localhost:5173/?room=...&mode=ws-relay&ws=...#key=..." --out notes.md
   zorv export ws://localhost:8080 --key <base64url-key> --out notes.md`;
 
+// Keep in sync with the space-separated value options consumed by parseArgs() and parseExportArgs().
+const ROOT_VALUE_FLAGS = new Set(['--url', '--host', '--port', '--relay', '--format']);
+const EXPORT_VALUE_FLAGS = new Set(['--out', '-o', '--key', '--timeout', '--format']);
+
 function isHelpFlag(arg: string): boolean {
   return arg === '--help' || arg === '-h';
+}
+
+function isVersionFlag(arg: string): boolean {
+  return arg === '--version' || arg === '-v';
+}
+
+function hasStandaloneFlag(
+  argv: string[],
+  predicate: (arg: string) => boolean,
+  valueFlags: ReadonlySet<string>,
+): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') {
+      break;
+    }
+    if (predicate(arg)) {
+      return true;
+    }
+    if (valueFlags.has(arg)) {
+      i += 1;
+    }
+  }
+  return false;
+}
+
+function failUsage(message?: string): never {
+  if (message) {
+    console.error(`Error: ${message}`);
+  }
+  console.error(USAGE_LINE);
+  console.error('Run "zorv --help" for usage examples and options.');
+  process.exit(1);
 }
 
 function parseArgs(argv: string[]): {
@@ -193,16 +252,30 @@ function parseArgs(argv: string[]): {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--url' && argv[i + 1]) {
-      baseUrl = argv[++i];
-    } else if (arg === '--host' && argv[i + 1]) {
-      host = argv[++i];
-    } else if (arg === '--port' && argv[i + 1] !== undefined) {
-      const parsed = Number.parseInt(argv[++i], 10);
-      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
-        port = parsed;
+    if (arg === '--url') {
+      if (i + 1 >= argv.length) {
+        failUsage('Missing value for --url');
       }
-    } else if (arg === '--relay' && argv[i + 1]) {
+      baseUrl = argv[++i];
+    } else if (arg === '--host') {
+      if (i + 1 >= argv.length) {
+        failUsage('Missing value for --host');
+      }
+      host = argv[++i];
+    } else if (arg === '--port') {
+      if (i + 1 >= argv.length) {
+        failUsage('Missing value for --port');
+      }
+      const rawPort = argv[++i];
+      const parsed = Number.parseInt(rawPort, 10);
+      if (!/^\d+$/.test(rawPort) || !Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+        failUsage(`Invalid port "${rawPort}". Expected an integer between 0 and 65535.`);
+      }
+      port = parsed;
+    } else if (arg === '--relay') {
+      if (i + 1 >= argv.length) {
+        failUsage('Missing value for --relay');
+      }
       relayUrl = argv[++i];
     } else if (arg === '--no-color') {
       noColor = true;
@@ -215,16 +288,15 @@ function parseArgs(argv: string[]): {
         process.exit(1);
       }
       format = value;
-    } else if (!arg.startsWith('-')) {
+    } else if (arg.startsWith('-')) {
+      failUsage(`Unknown option "${arg}"`);
+    } else {
       filePath = arg;
     }
   }
 
   if (!filePath) {
-    console.error(
-      'Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--no-color] [--read-only] [--format text|json]',
-    );
-    process.exit(1);
+    failUsage();
   }
 
   return {
@@ -378,15 +450,24 @@ async function runExport(argv: string[]): Promise<void> {
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === 'export') {
-    if (argv.slice(1).some(isHelpFlag)) {
+    const exportArgs = argv.slice(1);
+    if (hasStandaloneFlag(exportArgs, isHelpFlag, EXPORT_VALUE_FLAGS)) {
       console.log(EXPORT_HELP_TEXT);
       return;
     }
-    await runExport(argv.slice(1));
+    if (hasStandaloneFlag(exportArgs, isVersionFlag, EXPORT_VALUE_FLAGS)) {
+      console.log(getPackageVersion());
+      return;
+    }
+    await runExport(exportArgs);
     return;
   }
-  if (argv.some(isHelpFlag)) {
-    console.log(HELP_TEXT);
+  if (hasStandaloneFlag(argv, isHelpFlag, ROOT_VALUE_FLAGS)) {
+    console.log(formatHelpText());
+    return;
+  }
+  if (hasStandaloneFlag(argv, isVersionFlag, ROOT_VALUE_FLAGS)) {
+    console.log(getPackageVersion());
     return;
   }
 
